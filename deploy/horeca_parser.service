@@ -1,0 +1,23 @@
+# /etc/systemd/system/horeca_parser.service
+# Полный прогон парсера. Запуск ТОЛЬКО с --no-block (oneshot блокируется на часы):
+#   systemctl start --no-block horeca_parser.service
+[Unit]
+Description=HORECA Crimea Parser (full run: OSM + VK + Yandex Maps + Crawler + enrichment)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/horeca_parser
+ExecStart=/home/horeca_parser/venv/bin/python main.py
+Environment=PYTHONUNBUFFERED=1
+StandardOutput=append:/home/horeca_parser/parser.log
+StandardError=append:/home/horeca_parser/parser.log
+# Прогон с ENRICH_MAX_SITES=400 укладывается в часы, не сутки.
+TimeoutStartSec=12h
+# Chromium течёт; лимит защищает соседей по серверу от OOM.
+MemoryMax=3G
+OOMPolicy=stop
+
+[Install]
+WantedBy=multi-user.target
