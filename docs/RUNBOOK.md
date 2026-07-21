@@ -34,9 +34,7 @@
    права: код не должен быть world-writable; `.env`, OAuth token и
    service-account JSON — `0600`, владелец — пользователь сервиса; `output/`
    и `.cache/ms-playwright/` доступны ему на запись.
-6. Установить `deploy/horeca-parser.logrotate` в `/etc/logrotate.d/` и
-   проверить `logrotate -d /etc/logrotate.d/horeca-parser`.
-7. На Ubuntu 23.10+ установить root-owned профиль
+6. На Ubuntu 23.10+ установить root-owned профиль
    `deploy/horeca-parser-chromium.apparmor` в `/etc/apparmor.d/` и выполнить
    `systemctl reload apparmor`. Не отключать
    `kernel.apparmor_restrict_unprivileged_userns` глобально и не добавлять
@@ -107,7 +105,7 @@ AUTO_NOTIFY=0 AUTO_UPLOAD=0 venv/bin/python main.py
 ```
 
 Следить за process exit code, RAM/swap, свободным диском,
-`/var/log/horeca-parser/parser.log`,
+`journalctl -u horeca_parser.service -f`,
 `output/progress.json` и `output/run_summary.json`. Не считать запуск успешным
 только по наличию CSV: обязательны exit code `0`, непустой master и отсутствие
 failures в summary.
@@ -131,7 +129,8 @@ failures в summary.
 
 ## 6. Регулярная эксплуатация
 
-- Ротировать `parser.log`; ограничить срок хранения raw result/enriched files.
+- Настроить срок хранения journald; ограничить срок хранения raw
+  result/enriched files.
 - Передавать в `Email_horeca_send` только `outreach_ready.xlsx`, никогда не
   полный `master_all.xlsx`; каждый новый `run_id` требует отдельного approval.
 - Хранить внешний версионный backup `output/`, включая `dedup.db`, manifests и

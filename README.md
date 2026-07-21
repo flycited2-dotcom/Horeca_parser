@@ -150,7 +150,7 @@ systemctl daemon-reload
 # systemctl enable --now horeca_parser.timer
 # Ручной запуск — ВСЕГДА с --no-block (oneshot блокируется на часы):
 systemctl start --no-block horeca_parser.service
-tail -f /var/log/horeca-parser/parser.log
+journalctl -u horeca_parser.service -f
 ```
 
 ## Расширение на другие категории объектов (на будущее)

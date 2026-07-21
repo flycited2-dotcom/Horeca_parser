@@ -11,6 +11,8 @@ def test_service_keeps_browser_install_read_only_and_sandboxed():
     assert "ReadWritePaths=/home/horeca_parser/output" in unit
     assert "ReadWritePaths=/home/horeca_parser/output /home/horeca_parser/.cache" not in unit
     assert "XDG_CONFIG_HOME=/home/horeca_parser/output/.browser-config" in unit
+    assert "StandardOutput=journal" in unit
+    assert "append:/var/log" not in unit
 
 
 def test_apparmor_allows_userns_only_for_root_owned_playwright_paths():

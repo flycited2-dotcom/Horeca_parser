@@ -26,10 +26,9 @@ ExecStartPre=+/usr/bin/install -d -o root -g horeca-parser -m 0750 /home/horeca_
 ExecStartPre=+/usr/bin/install -d -o horeca-parser -g horeca-parser -m 0700 /home/horeca_parser/output/.browser-config
 ExecStartPre=+/usr/bin/install -d -o horeca-parser -g horeca-parser -m 0700 /home/horeca_parser/output/.browser-cache
 
-LogsDirectory=horeca-parser
-LogsDirectoryMode=0750
-StandardOutput=append:/var/log/horeca-parser/parser.log
-StandardError=append:/var/log/horeca-parser/parser.log
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=horeca-parser
 
 # Chromium-compatible hardening.  Avoid syscall filters/PrivateUsers here:
 # both commonly break Chromium's own user-namespace sandbox.
