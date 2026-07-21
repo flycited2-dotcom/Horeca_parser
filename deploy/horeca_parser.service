@@ -13,6 +13,7 @@ Group=horeca-parser
 WorkingDirectory=/home/horeca_parser
 ExecStart=/home/horeca_parser/venv/bin/python main.py
 Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=HOME=/home/horeca_parser
 Environment=PLAYWRIGHT_BROWSERS_PATH=/home/horeca_parser/.cache/ms-playwright
 
