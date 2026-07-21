@@ -79,6 +79,30 @@ NEGATIVE_TERMS = (
     "футбольный клуб", "хоккейный клуб", "танцевальный клуб", "книжный клуб",
     "мотоклуб", "автоклуб", "детский клуб", "туристический клуб",
     "салон красоты", "ногтевой", "вакансии", "доска объявлений",
+    "мебель", "клининг", "уборка", "роспись стен", "картины на заказ",
+    "интернет+тв", "интернет и тв", "строитель", "архитект", "недвижим",
+    "снять квартиру", "квартиры посуточно", "доставка воды", "собор",
+    "церковь", "храм", "викторин", "квиз", "тематические игры",
+)
+
+PRIMARY_FOOD_RE = re.compile(
+    r"\b(?:ресторан\w*|кафе|кофейн\w*|столов\w*|фудкорт\w*|"
+    r"пицц\w*|кондитер\w*|пекар\w*|выпеч\w*|торт\w*|суши|ролл\w*|"
+    r"бургер\w*|фастфуд\w*|паб\w*|бар\b|гастробар\w*|лаунж\w*|"
+    r"доставка еды|кулинари\w*|restaurant\w*|cafe|coffee|pizza|pub|lounge)\b",
+    re.IGNORECASE,
+)
+ACCOMMODATION_PRIMARY_RE = re.compile(
+    r"\b(?:отел\w*|гостиниц\w*|гостев\w+ дом\w*|пансионат\w*|санатори\w*|"
+    r"апартамент\w*|хостел\w*|курорт\w*|resort|hotel|villa)\b",
+    re.IGNORECASE,
+)
+NON_HORECA_PRIMARY_RE = re.compile(
+    r"\b(?:мебел\w*|клининг\w*|уборк\w*|роспись\w*|картин\w*|"
+    r"интернет\+?тв|провайдер\w*|архитек\w*|строител\w*|недвижим\w*|"
+    r"квартир\w*|вод\w*|собор\w*|церк\w*|храм\w*|квиз\w*|викторин\w*|"
+    r"экскурси\w*|путешеств\w*)\b",
+    re.IGNORECASE,
 )
 
 
@@ -144,6 +168,19 @@ def _group_relevance(group: dict, matched_queries: list[str]) -> tuple[float, li
         flags.append("vk_negative_terms")
     if not positives:
         flags.append("vk_weak_relevance")
+    primary = " ".join(str(group.get(key) or "") for key in ("name", "activity"))
+    has_primary_food = bool(PRIMARY_FOOD_RE.search(primary))
+    if has_primary_food:
+        score = min(1.0, score + 0.15)
+    else:
+        flags.append("vk_no_primary_food_signal")
+        score = min(score, 0.65)
+    if ACCOMMODATION_PRIMARY_RE.search(primary) and not has_primary_food:
+        flags.append("vk_accommodation_primary")
+        score = min(score, 0.35)
+    if NON_HORECA_PRIMARY_RE.search(primary) and not has_primary_food:
+        flags.append("vk_non_horeca_primary")
+        score = min(score, 0.25)
     if score < 0.5:
         flags.append("manual_review")
     return score, flags

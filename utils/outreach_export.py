@@ -30,7 +30,10 @@ TARGET_TYPES = {
     "столовая", "фудкорт", "пиццерия", "кондитерская",
 }
 
-HARD_REJECT_FLAGS = {"outside_crimea", "vk_negative_terms"}
+HARD_REJECT_FLAGS = {
+    "outside_crimea", "vk_negative_terms", "vk_accommodation_primary",
+    "vk_non_horeca_primary",
+}
 EMAIL_RE = re.compile(r"[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}", re.I)
 EMAIL_BLACKLIST = re.compile(
     r"(?:^|@)(?:example(?:\.|@)|test(?:\.|@))|"
