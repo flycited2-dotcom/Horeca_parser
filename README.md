@@ -141,6 +141,9 @@ python3 -m venv venv && venv/bin/pip install -r requirements.lock
 sudo -u horeca-parser env HOME=/home/horeca_parser \
   PLAYWRIGHT_BROWSERS_PATH=/home/horeca_parser/.cache/ms-playwright \
   venv/bin/playwright install chromium
+chown -R root:horeca-parser /home/horeca_parser/.cache
+# Ubuntu 23.10+: установить deploy/horeca-parser-chromium.apparmor в
+# /etc/apparmor.d/ и reload AppArmor (не использовать --no-sandbox).
 cp deploy/horeca_parser.* /etc/systemd/system/
 systemctl daemon-reload
 # timer включать только после canary и полного ручного прогона:

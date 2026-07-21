@@ -20,6 +20,8 @@
    sudo -u horeca-parser env HOME=/home/horeca_parser \
      PLAYWRIGHT_BROWSERS_PATH=/home/horeca_parser/.cache/ms-playwright \
      venv/bin/playwright install chromium
+   chown -R root:horeca-parser /home/horeca_parser/.cache
+   chmod -R u=rwX,g=rX,o= /home/horeca_parser/.cache
    ```
 
 4. Запустить unit-тесты без сетевых парсеров:
@@ -34,6 +36,12 @@
    и `.cache/ms-playwright/` доступны ему на запись.
 6. Установить `deploy/horeca-parser.logrotate` в `/etc/logrotate.d/` и
    проверить `logrotate -d /etc/logrotate.d/horeca-parser`.
+7. На Ubuntu 23.10+ установить root-owned профиль
+   `deploy/horeca-parser-chromium.apparmor` в `/etc/apparmor.d/` и выполнить
+   `systemctl reload apparmor`. Не отключать
+   `kernel.apparmor_restrict_unprivileged_userns` глобально и не добавлять
+   Chromium флаг `--no-sandbox`. Основание: официальная инструкция Chromium
+   `docs/security/apparmor-userns-restrictions.md`.
 
 ## 2. Preflight
 
