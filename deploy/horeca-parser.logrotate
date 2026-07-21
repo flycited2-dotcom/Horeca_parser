@@ -1,0 +1,10 @@
+/var/log/horeca-parser/parser.log {
+    weekly
+    rotate 12
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    dateext
+}

@@ -8,11 +8,41 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+User=horeca-parser
+Group=horeca-parser
 WorkingDirectory=/home/horeca_parser
 ExecStart=/home/horeca_parser/venv/bin/python main.py
 Environment=PYTHONUNBUFFERED=1
-StandardOutput=append:/home/horeca_parser/parser.log
-StandardError=append:/home/horeca_parser/parser.log
+Environment=HOME=/home/horeca_parser
+Environment=PLAYWRIGHT_BROWSERS_PATH=/home/horeca_parser/.cache/ms-playwright
+
+# install(1) is prefixed with '+' so only these preparation commands retain
+# manager privileges; the parser and Chromium always run as horeca-parser.
+ExecStartPre=+/usr/bin/install -d -o horeca-parser -g horeca-parser -m 0750 /home/horeca_parser/output
+ExecStartPre=+/usr/bin/install -d -o horeca-parser -g horeca-parser -m 0750 /home/horeca_parser/.cache/ms-playwright
+
+LogsDirectory=horeca-parser
+LogsDirectoryMode=0750
+StandardOutput=append:/var/log/horeca-parser/parser.log
+StandardError=append:/var/log/horeca-parser/parser.log
+
+# Chromium-compatible hardening.  Avoid syscall filters/PrivateUsers here:
+# both commonly break Chromium's own user-namespace sandbox.
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictRealtime=true
+LockPersonality=true
+ReadWritePaths=/home/horeca_parser/output /home/horeca_parser/.cache/ms-playwright
+ReadWritePaths=-/home/horeca_parser/token.json
 # Прогон с ENRICH_MAX_SITES=400 укладывается в часы, не сутки.
 TimeoutStartSec=12h
 # Chromium течёт; лимит защищает соседей по серверу от OOM.

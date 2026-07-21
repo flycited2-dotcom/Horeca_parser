@@ -21,6 +21,7 @@ import asyncio
 import csv
 import os
 import re
+import socket
 from datetime import datetime
 from urllib.parse import urlparse, urljoin
 
@@ -28,13 +29,41 @@ import aiohttp
 
 from utils.storage import save_item
 from utils.aggregators import is_aggregator
-from parsers.email_finder import pick_email, pick_phone, pick_address, pick_address_from_html
+from utils.net_safety import (
+    UnsafeURLError,
+    resolve_public_host,
+    validate_public_url,
+)
+from parsers.email_finder import (
+    pick_address,
+    pick_address_from_html,
+    pick_emails,
+    pick_phones,
+)
 
 
-MAX_PAGES_PER_DOMAIN = 15
-MAX_TOTAL_PAGES = 4000
-PARALLEL = 15
+def _positive_env_int(name: str, default: int, minimum: int = 1) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, value)
+
+
+MAX_PAGES_PER_DOMAIN = _positive_env_int("CRAWLER_MAX_PAGES_PER_DOMAIN", 15)
+_common_item_limit = _positive_env_int("MAX_ITEMS_PER_SOURCE", 0, minimum=0)
+_default_total_pages = (
+    min(4000, max(25, _common_item_limit * 10))
+    if _common_item_limit
+    else 4000
+)
+MAX_TOTAL_PAGES = _positive_env_int(
+    "CRAWLER_MAX_TOTAL_PAGES", _default_total_pages
+)
+PARALLEL = _positive_env_int("CRAWLER_PARALLEL", 15)
 HTTP_TIMEOUT = aiohttp.ClientTimeout(total=15)
+MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+MAX_REDIRECTS = 5
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
@@ -67,6 +96,28 @@ def _origin(url: str) -> str:
     return f"{p.scheme}://{p.netloc}"
 
 
+class _PublicOnlyResolver(aiohttp.abc.AbstractResolver):
+    """aiohttp resolver that pins connections to validated public IPs."""
+
+    async def resolve(self, host: str, port: int = 0,
+                      family: int = socket.AF_UNSPEC):
+        answers = await asyncio.to_thread(resolve_public_host, host, port, family)
+        return [
+            {
+                "hostname": host,
+                "host": address,
+                "port": port,
+                "family": answer_family,
+                "proto": socket.IPPROTO_TCP,
+                "flags": 0,
+            }
+            for answer_family, address in answers
+        ]
+
+    async def close(self) -> None:
+        return None
+
+
 def _strip(s: str) -> str:
     s = TAG_RE.sub(" ", s or "")
     return WS_RE.sub(" ", s).strip()
@@ -94,6 +145,11 @@ def _load_seeds_from_csv(path: str) -> list[str]:
                         continue
                     o = _origin(w)
                     if not o or is_aggregator(o):
+                        continue
+                    try:
+                        # DNS is enforced by _PublicOnlyResolver at connect time.
+                        validate_public_url(o, resolve_dns=False)
+                    except UnsafeURLError:
                         continue
                     origins.add(o)
                 if origins:
@@ -140,15 +196,43 @@ def _extract_links(html: str, base_origin: str) -> set[str]:
 
 
 async def _fetch(session: aiohttp.ClientSession, url: str) -> str:
-    try:
-        async with session.get(url, timeout=HTTP_TIMEOUT, allow_redirects=True,
-                               headers={"User-Agent": UA}) as r:
-            ctype = r.headers.get("Content-Type", "").lower()
-            if "text/html" not in ctype and "xml" not in ctype:
-                return ""
-            return await r.text(errors="replace")
-    except Exception:
-        return ""
+    current = url
+    for _redirect_count in range(MAX_REDIRECTS + 1):
+        try:
+            # Literal/private targets are rejected here; hostnames are resolved
+            # and pinned by the connector's _PublicOnlyResolver.
+            validate_public_url(current, resolve_dns=False)
+            async with session.get(
+                current,
+                timeout=HTTP_TIMEOUT,
+                allow_redirects=False,
+                headers={"User-Agent": UA},
+            ) as r:
+                if r.status in {301, 302, 303, 307, 308}:
+                    location = r.headers.get("Location", "")
+                    if not location:
+                        return ""
+                    current = urljoin(current, location)
+                    continue
+                if r.status >= 400:
+                    return ""
+                ctype = r.headers.get("Content-Type", "").lower()
+                if "text/html" not in ctype and "xml" not in ctype:
+                    return ""
+                try:
+                    declared_size = int(r.headers.get("Content-Length", "0"))
+                except ValueError:
+                    declared_size = 0
+                if declared_size > MAX_RESPONSE_BYTES:
+                    return ""
+                body = await r.content.read(MAX_RESPONSE_BYTES + 1)
+                if len(body) > MAX_RESPONSE_BYTES:
+                    return ""
+                encoding = r.charset or "utf-8"
+                return body.decode(encoding, errors="replace")
+        except (UnsafeURLError, aiohttp.ClientError, asyncio.TimeoutError, UnicodeError):
+            return ""
+    return ""
 
 
 async def _sitemap_urls(session: aiohttp.ClientSession, origin: str) -> list[str]:
@@ -208,6 +292,8 @@ async def _crawl_domain(session: aiohttp.ClientSession, origin: str,
     best_phone = ""
     best_email = ""
     best_address = ""
+    all_phones: list[str] = []
+    all_emails: list[str] = []
     has_horeca_trigger = False
 
     while queue and pages_in_domain < MAX_PAGES_PER_DOMAIN \
@@ -234,10 +320,17 @@ async def _crawl_domain(session: aiohttp.ClientSession, origin: str,
                 main_name = cand
 
         # Контакты — берём первое непустое
-        if not best_email:
-            best_email = pick_email(html)
-        if not best_phone:
-            best_phone = pick_phone(html)
+        for email in pick_emails(html):
+            if email.casefold() not in {value.casefold() for value in all_emails}:
+                all_emails.append(email)
+        for phone in pick_phones(html):
+            digits = re.sub(r"\D", "", phone)
+            if digits and digits not in {re.sub(r"\D", "", value) for value in all_phones}:
+                all_phones.append(phone)
+        if not best_email and all_emails:
+            best_email = all_emails[0]
+        if not best_phone and all_phones:
+            best_phone = all_phones[0]
         if not best_address:
             best_address = pick_address_from_html(html) or pick_address(_strip(html))
 
@@ -276,8 +369,15 @@ async def _crawl_domain(session: aiohttp.ClientSession, origin: str,
         "phone": best_phone,
         "email": best_email,
         "website": origin,
+        "all_phones": " | ".join(all_phones),
+        "all_emails": " | ".join(all_emails),
+        "all_websites": origin,
         "category": cat,
         "source": "Crawler",
+        "source_id": origin.casefold(),
+        "source_url": origin,
+        "confidence": "0.72" if best_address else "0.58",
+        "quality_flags": "" if best_address else "missing_address|manual_review",
         "parsed_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
     }):
         return 1
@@ -302,7 +402,12 @@ async def run(context):
     total_counter = [0]  # mutable closure
     added_total = 0
 
-    connector = aiohttp.TCPConnector(limit=PARALLEL, ssl=False)
+    # TLS verification stays enabled (aiohttp default).  The custom resolver
+    # prevents DNS/private-address SSRF and supplies the exact checked IPs.
+    connector = aiohttp.TCPConnector(
+        limit=PARALLEL,
+        resolver=_PublicOnlyResolver(),
+    )
     async with aiohttp.ClientSession(connector=connector,
                                      timeout=HTTP_TIMEOUT) as session:
         sem = asyncio.Semaphore(PARALLEL)

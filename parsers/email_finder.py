@@ -14,16 +14,17 @@ import json
 import os
 import random
 import re
-import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from playwright.async_api import async_playwright
 
 from parsers.site_finder import find_website
-from parsers.vk_email import extract_email_from_vk
+from parsers.vk_email import extract_email_from_vk_async
 from utils.browser import create_browser_context
+from utils.csv_safety import neutralize_csv_formula
+from utils.safe_http import fetch_public_text
 from utils.storage import CSV_DELIMITER, FIELDS, normalize_phone
 
 OUTPUT_FILE = f"output/result_enriched_{datetime.now().strftime('%Y%m%d_%H%M')}.csv"
@@ -96,15 +97,40 @@ SOCIAL_HOSTS = (
 _SITEMAP_CONTACT_KW = {"contact", "about", "kontakt", "kontakty", "feedback", "obratnaya"}
 
 
-def _get_sitemap_contact_urls(base_url: str, limit: int = 5) -> list[str]:
+def _csv_safe_row(row: dict) -> dict:
+    """Neutralize spreadsheet formulas at the enrichment CSV boundary."""
+    return {
+        field: neutralize_csv_formula(str(row.get(field) or ""))
+        for field in FIELDS
+    }
+
+
+def _merge_flat_contacts(existing: str, incoming: str, *, phones: bool = False) -> str:
+    values: list[str] = []
+    seen: set[str] = set()
+    for raw in (existing, incoming):
+        for value in re.split(r"\s+\|\s+", str(raw or "")):
+            clean = value.strip()
+            identity = re.sub(r"\D", "", clean) if phones else clean.casefold().rstrip("/")
+            if clean and identity and identity not in seen:
+                seen.add(identity)
+                values.append(clean)
+    return " | ".join(values)
+
+
+async def _get_sitemap_contact_urls(base_url: str, limit: int = 5) -> list[str]:
     """Extract up to `limit` contact-looking URLs from sitemap.xml."""
     try:
-        url = f"{base_url.rstrip('/')}/sitemap.xml"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            if resp.status != 200:
-                return []
-            text = resp.read().decode("utf-8", errors="replace")
+        url = urljoin(base_url.rstrip("/") + "/", "sitemap.xml")
+        text = await fetch_public_text(
+            url,
+            timeout_seconds=10,
+            max_response_bytes=2 * 1024 * 1024,
+            headers={"User-Agent": "Mozilla/5.0"},
+            allowed_content_types=("xml", "text/plain", "text/html"),
+        )
+        if not text:
+            return []
         root = ET.fromstring(text)
         ns = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
         urls = [loc.text for loc in root.findall(".//sm:loc", ns) if loc.text]
@@ -165,28 +191,45 @@ def _email_score(email: str, site_domain: str) -> int:
     return score
 
 
-def pick_email(text: str, site_domain: str = "") -> str:
-    """Выбрать лучший email из текста с учётом домена сайта (фирменность)."""
+def pick_emails(text: str, site_domain: str = "") -> list[str]:
+    """Return every plausible email, ranked with the preferred one first."""
     if not text:
-        return ""
+        return []
     candidates = set()
     for e in EMAIL_RE.findall(text):
         candidates.add(e)
-    best = ""
-    best_score = -1
+    ranked: list[tuple[int, str]] = []
     for e in candidates:
-        s = _email_score(e, site_domain)
-        if s > best_score:
-            best = e
-            best_score = s
-    return best if best_score >= 0 else ""
+        score = _email_score(e, site_domain)
+        if score >= 0:
+            ranked.append((score, e))
+    ranked.sort(key=lambda pair: (-pair[0], pair[1].casefold()))
+    return [email for _score, email in ranked]
+
+
+def pick_email(text: str, site_domain: str = "") -> str:
+    """Выбрать лучший email из текста с учётом домена сайта (фирменность)."""
+    values = pick_emails(text, site_domain)
+    return values[0] if values else ""
+
+
+def pick_phones(text: str) -> list[str]:
+    if not text:
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for match in PHONE_RE.findall(text):
+        value = normalize_phone(match)
+        identity = re.sub(r"\D", "", value)
+        if identity and identity not in seen:
+            seen.add(identity)
+            result.append(value)
+    return result
 
 
 def pick_phone(text: str) -> str:
-    if not text:
-        return ""
-    matches = PHONE_RE.findall(text)
-    return normalize_phone(matches[0]) if matches else ""
+    values = pick_phones(text)
+    return values[0] if values else ""
 
 
 def _walk_json_for_address(obj) -> str:
@@ -324,8 +367,10 @@ async def _extract_from_jsonld(page) -> tuple[str, str]:
     return email, phone
 
 
-async def _extract_social(page) -> str:
-    """Подбор первой социальной ссылки на профиль организации."""
+async def _extract_socials(page) -> list[str]:
+    """Collect public social profile links while skipping share actions."""
+    result: list[str] = []
+    seen: set[str] = set()
     try:
         anchors = await page.query_selector_all("a[href^='http']")
         for a in anchors:
@@ -336,10 +381,36 @@ async def _extract_social(page) -> str:
                 low = href.lower()
                 if any(b in low for b in ("share", "sharer", "send_to", "post=")):
                     continue
-                return href.split("?")[0]
+                clean = href.split("?")[0]
+                identity = clean.casefold().rstrip("/")
+                if identity not in seen:
+                    seen.add(identity)
+                    result.append(clean)
     except Exception:
         pass
-    return ""
+    return result
+
+
+async def _extract_social(page) -> str:
+    """Подбор первой социальной ссылки на профиль организации."""
+    values = await _extract_socials(page)
+    return values[0] if values else ""
+
+
+async def _harvest_all_contacts(page, site_domain: str) -> tuple[list[str], list[str], list[str]]:
+    """Collect alternate contacts from one rendered page for audit/review."""
+    emails: list[str] = []
+    phones: list[str] = []
+    try:
+        page_html = await page.content()
+        emails = pick_emails(page_html, site_domain)
+        obfuscated = _decode_obfuscated_email(page_html)
+        if obfuscated and obfuscated.casefold() not in {value.casefold() for value in emails}:
+            emails.append(obfuscated)
+        phones = pick_phones(page_html)
+    except Exception:
+        pass
+    return emails, phones, await _extract_socials(page)
 
 
 async def _harvest_page(page, site_domain: str = "") -> tuple[str, str, str, str]:
@@ -391,16 +462,42 @@ async def _harvest_page(page, site_domain: str = "") -> tuple[str, str, str, str
     return email, phone, address, social
 
 
-async def enrich_from_website(page, website: str) -> tuple[str, str, str, str]:
-    """Возвращает (email, phone, address, social)."""
+async def enrich_from_website(page, website: str, include_all: bool = False) -> tuple[str, ...]:
+    """Return preferred contacts and, optionally, flattened alternatives."""
     email = phone = address = social = ""
+    all_emails: list[str] = []
+    all_phones: list[str] = []
+    all_socials: list[str] = []
     site_domain = _site_domain(website)
+
+    def add_values(target: list[str], values: list[str], *, phone_values: bool = False) -> None:
+        identities = {
+            (re.sub(r"\D", "", value) if phone_values else value.casefold().rstrip("/"))
+            for value in target
+        }
+        for value in values:
+            clean = (value or "").strip()
+            identity = re.sub(r"\D", "", clean) if phone_values else clean.casefold().rstrip("/")
+            if clean and identity and identity not in identities:
+                identities.add(identity)
+                target.append(clean)
+
+    def result() -> tuple[str, ...]:
+        preferred = (email, phone, address, social)
+        if not include_all:
+            return preferred
+        return preferred + (
+            " | ".join(all_emails),
+            " | ".join(all_phones),
+            " | ".join(all_socials),
+        )
+
     try:
         try:
             await page.goto(website, wait_until="domcontentloaded", timeout=20000)
         except Exception as e:
             print(f"    goto fail: {e}")
-            return "", "", "", ""
+            return result()
         await page.wait_for_timeout(1500)
         await _scroll_to_bottom(page, n=4)
         await page.wait_for_timeout(800)
@@ -410,12 +507,17 @@ async def enrich_from_website(page, website: str) -> tuple[str, str, str, str]:
         phone = phone or p
         address = address or a
         social = social or s
+        extra_emails, extra_phones, extra_socials = await _harvest_all_contacts(page, site_domain)
+        add_values(all_emails, [email] + extra_emails)
+        add_values(all_phones, [phone] + extra_phones, phone_values=True)
+        add_values(all_socials, [social] + extra_socials)
 
         if not (email and phone and address):
             # Build pages-to-visit list: standard paths + sitemap contact URLs
-            base_url = website.rstrip("/")
-            pages_to_visit: list[str] = [base_url + p for p in CONTACT_PATHS]
-            sitemap_urls = _get_sitemap_contact_urls(base_url)
+            parsed = urlparse(website)
+            base_url = f"{parsed.scheme}://{parsed.netloc}"
+            pages_to_visit: list[str] = [urljoin(base_url + "/", p.lstrip("/")) for p in CONTACT_PATHS]
+            sitemap_urls = await _get_sitemap_contact_urls(base_url)
             pages_to_visit.extend(u for u in sitemap_urls if u not in pages_to_visit)
 
             for page_url in pages_to_visit:
@@ -430,13 +532,20 @@ async def enrich_from_website(page, website: str) -> tuple[str, str, str, str]:
                     phone = phone or p
                     address = address or a
                     social = social or s
+                    extra_emails, extra_phones, extra_socials = await _harvest_all_contacts(page, site_domain)
+                    add_values(all_emails, [e] + extra_emails)
+                    add_values(all_phones, [p] + extra_phones, phone_values=True)
+                    add_values(all_socials, [s] + extra_socials)
                 except Exception:
                     continue
 
     except Exception:
         pass
 
-    return email, phone, address, social
+    add_values(all_emails, [email])
+    add_values(all_phones, [phone], phone_values=True)
+    add_values(all_socials, [social])
+    return result()
 
 
 async def run_enrichment(input_csv: str):
@@ -504,7 +613,7 @@ async def run_enrichment(input_csv: str):
                 extrasaction="ignore", restval="",
             )
             writer.writeheader()
-            writer.writerows(rows)
+            writer.writerows(_csv_safe_row(row) for row in rows)
         os.replace(tmp, OUTPUT_FILE)
 
     # Сразу делаем стартовый flush — даже если процесс умрёт на первом сайте,
@@ -542,10 +651,14 @@ async def run_enrichment(input_csv: str):
                 sites_visited += 1
                 print(f"  [{i + 1}/{len(rows)}] {row.get('name','?')} → {row['website']}")
                 try:
-                    email, phone, address, social = await enrich_from_website(page, row["website"])
+                    (
+                        email, phone, address, social,
+                        all_emails, all_phones, all_socials,
+                    ) = await enrich_from_website(page, row["website"], include_all=True)
                 except Exception as e:
                     print(f"    ошибка: {e}")
                     email = phone = address = social = ""
+                    all_emails = all_phones = all_socials = ""
 
                 if need_email and email:
                     row["email"] = email
@@ -559,11 +672,29 @@ async def run_enrichment(input_csv: str):
                 if need_social and social:
                     row["social"] = social
                     print(f"    social: {social}")
+                if all_emails:
+                    row["all_emails"] = _merge_flat_contacts(
+                        row.get("all_emails") or row.get("email", ""), all_emails
+                    )
+                if all_phones:
+                    row["all_phones"] = _merge_flat_contacts(
+                        row.get("all_phones") or row.get("phone", ""),
+                        all_phones,
+                        phones=True,
+                    )
+                if all_socials:
+                    row["all_socials"] = _merge_flat_contacts(
+                        row.get("all_socials") or row.get("social", ""), all_socials
+                    )
+                row["all_websites"] = _merge_flat_contacts(
+                    row.get("all_websites") or row.get("website", ""),
+                    row.get("website", ""),
+                )
 
                 # VK fallback: if no email found yet and record has a VK social link
                 if not row.get("email") and "vk.com" in (row.get("social") or ""):
                     try:
-                        vk_email = extract_email_from_vk(row["social"])
+                        vk_email = await extract_email_from_vk_async(row["social"])
                         if vk_email:
                             row["email"] = vk_email
                             print(f"[vk_email] {row.get('name')} → {vk_email}")

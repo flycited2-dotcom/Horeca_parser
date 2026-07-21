@@ -27,6 +27,8 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+from utils.csv_safety import neutralize_csv_formula
+
 
 HEADERS = [
     "Город", "Название", "Тип клиента", "Категория",
@@ -133,7 +135,11 @@ def _write_sheet(ws, rows: list[dict], with_filter: bool = True) -> None:
 
         for c_idx, csv_field in enumerate(CSV_FIELD_ORDER, start=1):
             val = row.get(csv_field, "") or ""
-            cell = ws.cell(row=r_idx, column=c_idx, value=val)
+            cell = ws.cell(
+                row=r_idx,
+                column=c_idx,
+                value=neutralize_csv_formula(val),
+            )
             header = HEADERS[c_idx - 1]
 
             if header in WRAP_COLS:
@@ -222,8 +228,12 @@ def _write_summary(ws, rows: list[dict], src_csv: str) -> None:
 
     bold = Font(bold=True)
     for r_idx, (k, v) in enumerate(lines, start=1):
-        ws.cell(row=r_idx, column=1, value=k).font = bold if not k.startswith("  ") else Font()
-        ws.cell(row=r_idx, column=2, value=v)
+        ws.cell(
+            row=r_idx,
+            column=1,
+            value=neutralize_csv_formula(k),
+        ).font = bold if not k.startswith("  ") else Font()
+        ws.cell(row=r_idx, column=2, value=neutralize_csv_formula(v))
     ws.column_dimensions["A"].width = 28
     ws.column_dimensions["B"].width = 30
 

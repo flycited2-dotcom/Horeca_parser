@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import re
+import html as html_lib
 import urllib.parse
 import urllib.request
+
+from utils.net_safety import UnsafeURLError, validate_public_url
 
 _BLACKLIST = {
     "tripadvisor.com", "tripadvisor.ru", "yandex.ru", "google.com",
@@ -20,6 +23,24 @@ _RESULT_URL_RE = re.compile(r'<a[^>]+class="[^"]*result__url[^"]*"[^>]*>([^<]+)<
 _HREF_RE = re.compile(r'href="(https?://[^"]+)"', re.I)
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validate every redirect before urllib follows it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        validate_public_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_SAFE_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+
+
+def _safe_candidate(url: str) -> str | None:
+    try:
+        return validate_public_url(html_lib.unescape(url))
+    except UnsafeURLError:
+        return None
+
+
 def find_website(name: str, city: str, timeout: int = 15) -> str | None:
     """
     Search DuckDuckGo HTML for the official website of the given venue.
@@ -32,7 +53,8 @@ def find_website(name: str, city: str, timeout: int = 15) -> str | None:
         headers={"User-Agent": "Mozilla/5.0 (compatible; HorecaSiteFinder/1.0)"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        validate_public_url(url)
+        with _SAFE_OPENER.open(req, timeout=timeout) as resp:
             html = resp.read().decode("utf-8", errors="replace")
     except Exception:
         return None
@@ -42,6 +64,9 @@ def find_website(name: str, city: str, timeout: int = 15) -> str | None:
         href = match.group(1).strip()
         if not href.startswith("http"):
             href = "https://" + href
+        href = _safe_candidate(href)
+        if not href:
+            continue
         domain = _extract_domain(href)
         if domain and not any(bl in domain for bl in _BLACKLIST):
             return href
@@ -49,6 +74,9 @@ def find_website(name: str, city: str, timeout: int = 15) -> str | None:
     # Fallback: look for any https link not in blacklist
     for match in _HREF_RE.finditer(html):
         href = match.group(1)
+        href = _safe_candidate(href)
+        if not href:
+            continue
         domain = _extract_domain(href)
         if domain and not any(bl in domain for bl in _BLACKLIST):
             return href
@@ -58,6 +86,7 @@ def find_website(name: str, city: str, timeout: int = 15) -> str | None:
 
 def _extract_domain(url: str) -> str:
     try:
-        return urllib.parse.urlparse(url).netloc.lstrip("www.")
+        host = urllib.parse.urlparse(url).hostname or ""
+        return host[4:] if host.startswith("www.") else host
     except Exception:
         return ""
