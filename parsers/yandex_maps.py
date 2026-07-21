@@ -3,9 +3,8 @@
 Стратегия:
 1. Открываем yandex.ru/maps/?text=<запрос>
 2. Ждём появления .search-snippet-view, скроллим левую панель — подгружаются все
-3. Из сниппета забираем name + address
-4. Кликаем — URL меняется на /maps/org/<id>. Берём ID
-5. По ID открываем yandex.ru/maps/org/<id>/?display-text=хотель — там телефон/сайт виден без WebGL
+3. До навигации фиксируем name, address и устойчивую ссылку /maps/org/<slug>/<id>
+4. По ID открываем отдельную страницу организации — там телефон/сайт видны без WebGL
 """
 import asyncio
 import os
@@ -16,7 +15,9 @@ from urllib.parse import quote_plus, urlparse
 
 from utils.storage import save_item
 
-ORG_ID_RE = re.compile(r"/maps/org/(\d+)")
+# Typical URL: /maps/org/fabrikant/1324964934/. Requiring at least six
+# digits prevents names such as "23 Cafe" from becoming the bogus id "23".
+ORG_ID_RE = re.compile(r"/maps/org/(?:[^/?#]+/)?(\d{6,})(?:[/?#]|$)")
 
 
 CITIES = [
@@ -240,6 +241,72 @@ async def _extract_org_id_after_click(page) -> str:
     return ""
 
 
+def _extract_org_id(value: str) -> str:
+    match = ORG_ID_RE.search(str(value or ""))
+    return match.group(1) if match else ""
+
+
+async def _snapshot_search_results(snippets: list, limit: int) -> list[dict]:
+    """Copy stable cards before navigation can rerender the search DOM."""
+    results: list[dict] = []
+    seen_ids: set[str] = set()
+    for snippet in snippets:
+        if len(results) >= limit:
+            break
+        try:
+            name = ""
+            for selector in (
+                ".search-business-snippet-view__title",
+                ".search-snippet-view__title",
+                "[class*='SnippetTitle']", "h3", "[class*='title']",
+            ):
+                element = await snippet.query_selector(selector)
+                if element:
+                    name = (await element.inner_text()).strip()
+                    if name:
+                        break
+            if not name:
+                continue
+
+            address = ""
+            for selector in (
+                ".search-business-snippet-view__address",
+                "[class*='address']",
+            ):
+                element = await snippet.query_selector(selector)
+                if element:
+                    address = (await element.inner_text()).strip()
+                    if address:
+                        break
+
+            hrefs = await snippet.eval_on_selector_all(
+                "a[href]", "elements => elements.map(element => element.href)"
+            )
+            source_url = ""
+            org_id = ""
+            for href in hrefs or []:
+                candidate_id = _extract_org_id(href)
+                if candidate_id:
+                    org_id = candidate_id
+                    source_url = href.split("?", 1)[0]
+                    break
+            # Without a canonical ID we cannot open contacts, deduplicate the
+            # observation reliably, or distinguish a markup failure from a
+            # successful scrape. Let source thresholds expose that failure.
+            if not org_id or org_id in seen_ids:
+                continue
+            seen_ids.add(org_id)
+            results.append({
+                "name": name,
+                "address": address,
+                "org_id": org_id,
+                "source_url": source_url,
+            })
+        except Exception:
+            continue
+    return results
+
+
 async def _process_query(
     context, query_text: str, category: str, city: str, remaining: int = 0
 ):
@@ -275,49 +342,24 @@ async def _process_query(
         snippets = await page.query_selector_all(".search-snippet-view")
         print(f"  сниппетов: {len(snippets)}")
 
+        # Clicking a card rerenders the search DOM and invalidates the other
+        # ElementHandles. Snapshot canonical org links first and keep the
+        # search page stationary while detail pages are visited separately.
+        candidates = await _snapshot_search_results(snippets, per_query_limit)
+        print(f"  стабильных карточек: {len(candidates)}")
+
         added = 0
-        for i, sn in enumerate(snippets[:per_query_limit]):
+        for i, candidate in enumerate(candidates):
             try:
-                # имя из сниппета
-                name = ""
-                for sel in [".search-business-snippet-view__title",
-                            ".search-snippet-view__title",
-                            "[class*='SnippetTitle']", "h3", "[class*='title']"]:
-                    el = await sn.query_selector(sel)
-                    if el:
-                        t = (await el.inner_text()).strip()
-                        if t:
-                            name = t
-                            break
-                if not name:
-                    continue
-
-                # адрес из сниппета (если виден)
-                address = ""
-                for sel in [".search-business-snippet-view__address",
-                            "[class*='address']"]:
-                    el = await sn.query_selector(sel)
-                    if el:
-                        a = (await el.inner_text()).strip()
-                        if a:
-                            address = a
-                            break
-
-                # клик по сниппету → URL уходит на /maps/org/<id>
+                name = candidate["name"]
+                address = candidate["address"]
+                org_id = candidate["org_id"]
                 details = {
                     "phone": "", "website": "", "email": "",
                     "all_phones": "", "all_websites": "", "all_emails": "",
                 }
-                org_id = ""
-                try:
-                    await sn.scroll_into_view_if_needed()
-                    await sn.click(timeout=4000)
-                    await page.wait_for_timeout(random.randint(1500, 2500))
-                    org_id = await _extract_org_id_after_click(page)
-                    if org_id:
-                        details = await _scrape_org_page(context, org_id)
-                except Exception:
-                    pass
+                if org_id:
+                    details = await _scrape_org_page(context, org_id)
 
                 if save_item({
                     "city": city,
@@ -334,7 +376,7 @@ async def _process_query(
                     "matched_query": query_text,
                     "source": "Я.Карты",
                     "source_id": org_id,
-                    "source_url": f"https://yandex.ru/maps/org/{org_id}/" if org_id else url,
+                    "source_url": candidate["source_url"] or url,
                     "confidence": "0.95" if org_id else "0.65",
                     "quality_flags": "" if org_id else "missing_source_id|manual_review",
                     "parsed_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
