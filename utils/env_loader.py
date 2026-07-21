@@ -1,49 +1,75 @@
-"""Загрузка секретов из расщеплённых .env-файлов.
+"""Deterministic loading of split dotenv files.
 
-Цель: уменьшить blast radius при компрометации одного секрета.
-Грузит в таком порядке (последний выигрывает при коллизии ключей):
-  1. .env                 — общий fallback / совместимость
-  2. .env.tg              — Telegram токены и chat_id
-  3. .env.vk              — VK_TOKEN
-  4. .env.gdrive          — GDRIVE_FOLDER_ID, GDRIVE_TOKEN
-  5. .env.local           — локальные оверрайды (DEBUG, HEADLESS=0 на ноуте и т.п.)
+Precedence, from lowest to highest:
 
-Все опциональны: если файла нет — игнорируем. Это backward-compat с текущим
-прод-окружением, где живёт один монолитный `.env`.
+1. ``.env``
+2. ``.env.tg``
+3. ``.env.vk``
+4. ``.env.gdrive``
+5. any other ``.env.*`` file in lexical order
+6. ``.env.local``
+7. variables already present in the process environment
+
+The last rule is important for systemd ``Environment=`` entries and shell
+commands such as ``DRY_RUN=1 python main.py``: an on-disk file must never
+silently undo an explicit runtime override.
 """
 from __future__ import annotations
 
 import glob
 import os
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 
-_FILES_PRIORITY = (".env", ".env.tg", ".env.vk", ".env.gdrive", ".env.local")
+_BASE_FILES = (".env", ".env.tg", ".env.vk", ".env.gdrive")
+_LOCAL_FILE = ".env.local"
+
+
+def _ordered_env_files(base_dir: str) -> list[str]:
+    """Return existing dotenv files in their merge order."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def add(path: str) -> None:
+        normalized = os.path.abspath(path)
+        if os.path.isfile(normalized) and normalized not in seen:
+            ordered.append(normalized)
+            seen.add(normalized)
+
+    for name in _BASE_FILES:
+        add(os.path.join(base_dir, name))
+
+    for path in sorted(glob.glob(os.path.join(base_dir, ".env.*"))):
+        name = os.path.basename(path)
+        if name == _LOCAL_FILE or name.endswith(".example"):
+            continue
+        add(path)
+
+    # Local overrides are intentionally last among files.
+    add(os.path.join(base_dir, _LOCAL_FILE))
+    return ordered
 
 
 def load_all_env(base_dir: str | None = None) -> list[str]:
-    """Загружает все .env-файлы из base_dir (по умолчанию — CWD).
+    """Load dotenv files without overwriting the process environment.
 
-    Возвращает список реально найденных файлов — для диагностики.
+    Later files override earlier files. Values that were present in
+    ``os.environ`` before this function was called win over every file.
+    Returns the loaded file names for non-secret diagnostics.
     """
-    cwd = base_dir or os.getcwd()
+    cwd = os.path.abspath(base_dir or os.getcwd())
+    file_values: dict[str, str] = {}
     loaded: list[str] = []
-    seen: set[str] = set()
-    # сначала строгий приоритетный порядок
-    for name in _FILES_PRIORITY:
-        path = os.path.join(cwd, name)
-        if os.path.isfile(path) and path not in seen:
-            load_dotenv(path, override=True)
-            loaded.append(name)
-            seen.add(path)
-    # потом любые дополнительные .env.* (например .env.crawler), не из списка.
-    # *.example — шаблоны с пустыми значениями, не грузим их никогда (иначе
-    # override=True затирает реальные секреты пустыми плейсхолдерами, если
-    # .env и .env.example лежат рядом — типичная локальная настройка).
-    for path in sorted(glob.glob(os.path.join(cwd, ".env.*"))):
-        if path in seen or path.endswith(".example"):
-            continue
-        load_dotenv(path, override=True)
+
+    for path in _ordered_env_files(cwd):
+        values = dotenv_values(path)
+        for key, value in values.items():
+            if key and value is not None:
+                file_values[key] = value
         loaded.append(os.path.basename(path))
-        seen.add(path)
+
+    # setdefault preserves explicit OS/systemd/shell overrides.
+    for key, value in file_values.items():
+        os.environ.setdefault(key, value)
+
     return loaded

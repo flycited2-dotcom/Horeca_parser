@@ -23,12 +23,17 @@ _DEFAULT_TOKEN = "token.json"
 SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 
 
+def configured_token_path() -> str:
+    """Return the OAuth token path, treating an empty env value as unset."""
+    return (os.getenv("GDRIVE_TOKEN") or "").strip() or _DEFAULT_TOKEN
+
+
 def _get_service():
     """Build authenticated Drive service: OAuth token, иначе service account."""
     from googleapiclient.discovery import build
 
-    token_path = os.getenv("GDRIVE_TOKEN", _DEFAULT_TOKEN)
-    sa_path = os.getenv("GDRIVE_SERVICE_ACCOUNT", "")
+    token_path = configured_token_path()
+    sa_path = (os.getenv("GDRIVE_SERVICE_ACCOUNT") or "").strip()
 
     if not os.path.exists(token_path):
         if sa_path and os.path.exists(sa_path):
@@ -50,8 +55,15 @@ def _get_service():
     if not creds.valid:
         if creds.expired and creds.refresh_token:
             creds.refresh(Request())
-            with open(token_path, "w") as f:
+            # A crash during refresh must not truncate the only refresh token.
+            tmp_path = token_path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 f.write(creds.to_json())
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, token_path)
         else:
             raise RuntimeError(
                 f"[gdrive] token expired or missing refresh_token. "

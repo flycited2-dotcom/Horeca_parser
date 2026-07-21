@@ -4,7 +4,6 @@
 """
 import json
 import os
-import time
 from datetime import datetime
 
 PROGRESS_PATH = "output/progress.json"
@@ -42,8 +41,8 @@ def update(**fields) -> dict:
     return cur
 
 
-def mark_started(pid: int | None = None) -> None:
-    write({
+def mark_started(pid: int | None = None, **metadata) -> None:
+    state = {
         "status": "running",
         "started_at": _now_iso(),
         "pid": pid or os.getpid(),
@@ -51,12 +50,16 @@ def mark_started(pid: int | None = None) -> None:
         "current_query": "",
         "current_count": 0,
         "completed_sources": [],
+        "source_results": [],
         "errors_last_5min": 0,
-    })
+    }
+    state.update(metadata)
+    write(state)
 
 
-def mark_stage(stage: str) -> None:
-    update(stage=stage, current_query="", current_count=0)
+def mark_stage(stage: str, **fields) -> None:
+    fields.update(stage=stage, current_query="", current_count=0)
+    update(**fields)
 
 
 def mark_query(query: str) -> None:
@@ -75,9 +78,23 @@ def mark_completed_source(source: str) -> None:
     update(completed_sources=sources)
 
 
-def mark_finished(result: str = "ok") -> None:
-    update(status=result, finished_at=_now_iso(), stage="done")
+def mark_source_result(result: dict) -> None:
+    cur = read()
+    results = list(cur.get("source_results", []))
+    results.append(dict(result))
+    update(source_results=results)
 
 
-def mark_failed(err: str) -> None:
-    update(status="failed", finished_at=_now_iso(), error=str(err)[:500])
+def mark_finished(result: str = "ok", **fields) -> None:
+    fields.update(status=result, finished_at=_now_iso(), stage="done")
+    update(**fields)
+
+
+def mark_failed(err: str, **fields) -> None:
+    fields.update(
+        status="failed",
+        finished_at=_now_iso(),
+        stage="failed",
+        error=str(err)[:500],
+    )
+    update(**fields)
