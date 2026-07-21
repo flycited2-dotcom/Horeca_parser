@@ -25,6 +25,8 @@ from urllib.parse import urlparse
 from utils.http_retry import http_request
 
 from utils.storage import save_item, normalize_phone
+from utils.categories import normalize as normalize_category
+from utils.geo_city import normalize_city_name
 
 API = "https://api.vk.com/method"
 V = "5.131"
@@ -66,6 +68,19 @@ PREFERRED_PREFIXES = ("reservation", "reservations", "booking", "reserve", "book
 _TOKEN_DEAD_CODES = (5, 15, 27, 28)
 _token_alert_sent = False  # один алерт за прогон
 
+POSITIVE_TERMS = (
+    "ресторан", "кафе", "кофейн", "столов", "фудкорт", "пицц", "суши",
+    "ролл", "бургер", "шаурм", "кондитер", "пекар", "выпеч", "фастфуд",
+    "fast food", "food", "еда", "кухн", "меню", "караоке", "паб", "pub",
+    "ночной клуб", "night club",
+)
+NEGATIVE_TERMS = (
+    "барбершоп", "barbershop", "барбер", "фитнес", "спортивный клуб",
+    "футбольный клуб", "хоккейный клуб", "танцевальный клуб", "книжный клуб",
+    "мотоклуб", "автоклуб", "детский клуб", "туристический клуб",
+    "салон красоты", "ногтевой", "вакансии", "доска объявлений",
+)
+
 
 def _maybe_alert_token_dead(error: dict) -> None:
     """Шлёт TG-алерт один раз за прогон, если ошибка VK означает invalid token."""
@@ -101,7 +116,68 @@ def _call(method: str, token: str, **params) -> dict:
         return {"error": {"error_msg": str(e)}}
     if isinstance(resp, dict) and "error" in resp:
         _maybe_alert_token_dead(resp["error"])
+        code = resp["error"].get("error_code")
+        if code in _TOKEN_DEAD_CODES:
+            raise RuntimeError(f"VK_TOKEN недействителен (code={code})")
     return resp
+
+
+def _group_relevance(group: dict, matched_queries: list[str]) -> tuple[float, list[str]]:
+    """Мягкая оценка релевантности: ничего ценного не теряем, шум маркируем."""
+    corpus = " ".join(
+        str(group.get(k) or "") for k in ("name", "activity", "description", "status")
+    ).lower()
+    positives = [term for term in POSITIVE_TERMS if term in corpus]
+    negatives = [term for term in NEGATIVE_TERMS if term in corpus]
+    query_hits = [q for q in matched_queries if q.lower() in corpus]
+
+    score = 0.35
+    score += min(0.45, len(positives) * 0.12)
+    score += min(0.15, len(query_hits) * 0.05)
+    score -= min(0.65, len(negatives) * 0.35)
+    score = max(0.0, min(1.0, score))
+
+    flags: list[str] = []
+    if negatives:
+        flags.append("vk_negative_terms")
+    if not positives:
+        flags.append("vk_weak_relevance")
+    if score < 0.5:
+        flags.append("manual_review")
+    return score, flags
+
+
+def _pick_address(group: dict) -> str:
+    addresses = group.get("addresses") or []
+    if isinstance(addresses, dict):
+        addresses = addresses.get("items") or addresses.get("addresses") or []
+    for address in addresses:
+        if not isinstance(address, dict):
+            continue
+        parts = []
+        city = address.get("city")
+        if isinstance(city, dict):
+            city = city.get("title") or city.get("name")
+        if city:
+            parts.append(str(city))
+        line = address.get("address") or address.get("title") or ""
+        if line:
+            parts.append(str(line))
+        if parts:
+            return ", ".join(dict.fromkeys(parts))
+    return ""
+
+
+def _category_for(group: dict, matched_queries: list[str]) -> str:
+    activity = str(group.get("activity") or "")
+    normalized = normalize_category(activity)
+    if normalized != "прочее":
+        return normalized
+    for query in matched_queries:
+        normalized = normalize_category(query)
+        if normalized != "прочее":
+            return normalized
+    return "прочее"
 
 
 def _site_domain(site: str) -> str:
@@ -173,9 +249,18 @@ async def run(context):
     print("\n=== VK Groups ===")
 
     # 1. Сбор group_id по матрице город × категория
-    found: dict[int, str] = {}  # group_id -> city_name откуда нашли
-    for city_id, city_name in VK_CITIES.items():
-        for q in QUERIES:
+    try:
+        max_cities = int(os.getenv("MAX_CITIES") or os.getenv("VK_MAX_CITIES") or "0")
+        max_queries = int(os.getenv("MAX_QUERIES_PER_SOURCE") or os.getenv("VK_MAX_QUERIES") or "0")
+        max_items = int(os.getenv("MAX_ITEMS_PER_SOURCE") or os.getenv("VK_MAX_GROUPS") or "0")
+    except ValueError:
+        max_cities = max_queries = max_items = 0
+
+    city_items = list(VK_CITIES.items())[:max_cities or None]
+    queries = QUERIES[:max_queries or None]
+    found: dict[int, dict] = {}  # group_id -> city + matched queries
+    for city_id, city_name in city_items:
+        for q in queries:
             r = _call("groups.search", token, q=q, city_id=city_id,
                       count=200, sort=0)
             time.sleep(RPS_PAUSE)
@@ -186,9 +271,17 @@ async def run(context):
                 continue
             for it in r.get("response", {}).get("items", []):
                 gid = it.get("id")
-                if gid and gid not in found:
-                    found[gid] = city_name
+                if not gid:
+                    continue
+                meta = found.setdefault(gid, {"city": city_name, "queries": set()})
+                meta["queries"].add(q)
+                if max_items and len(found) >= max_items:
+                    break
+            if max_items and len(found) >= max_items:
+                break
         print(f"  [VK] {city_name}: накоплено {len(found)} групп")
+        if max_items and len(found) >= max_items:
+            break
 
     if not found:
         print("  [VK] ничего не найдено")
@@ -223,24 +316,37 @@ async def run(context):
             email = _pick_email(contacts, desc, sdom)
             phone = _pick_phone(contacts)
             city_obj = g.get("city") or {}
+            meta = found.get(gid) or {"city": "Крым", "queries": set()}
+            matched_queries = sorted(meta.get("queries") or [])
             city = (city_obj.get("title") if isinstance(city_obj, dict) else "") \
-                or found.get(gid, "Крым")
+                or meta.get("city", "Крым")
+            city = normalize_city_name(city)
             screen = g.get("screen_name") or f"club{gid}"
             social = f"https://vk.com/{screen}"
             activity = g.get("activity") or "общепит"
+            confidence, quality_flags = _group_relevance(g, matched_queries)
+            if confidence <= 0.05:
+                continue
 
             if save_item({
                 "city": city,
                 "name": name,
-                "address": "",
+                "address": _pick_address(g),
                 "phone": phone,
                 "email": email,
                 "website": site,
                 "social": social,
-                "category": activity,
+                "category": _category_for(g, matched_queries),
+                "raw_category": activity,
+                "matched_query": " | ".join(matched_queries),
                 "source": "VK",
+                "source_id": str(gid),
+                "source_url": social,
+                "confidence": f"{confidence:.2f}",
+                "quality_flags": "|".join(quality_flags),
                 "parsed_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
             }):
                 added += 1
 
     print(f"\n[VK] добавлено: {added}")
+    return added

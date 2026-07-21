@@ -51,6 +51,14 @@ ALIASES = {
     "кондитерская": "кондитерская",
     "confectionery": "кондитерская",
     "bakery": "кондитерская",
+    "пекарня": "кондитерская",
+    "булочная": "кондитерская",
+    "pastry": "кондитерская",
+    "бургерная": "фастфуд",
+    "бургер": "фастфуд",
+    "шаурма": "фастфуд",
+    "доставка еды": "фастфуд",
+    "суши": "ресторан",
 }
 
 
@@ -61,7 +69,10 @@ def normalize(category: str) -> str:
     cat = category.lower().strip()
     if cat in ALIASES:
         return ALIASES[cat]
-    for key, val in ALIASES.items():
+    # Сначала более специфичные фразы: «суши-бар» должен стать рестораном,
+    # а не баром только потому, что короткий alias встретился раньше.
+    for key in sorted(ALIASES, key=len, reverse=True):
+        val = ALIASES[key]
         if key in cat:
             return val
     return DEFAULT

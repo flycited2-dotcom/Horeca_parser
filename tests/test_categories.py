@@ -29,3 +29,16 @@ def test_normalize_empty_returns_default():
 
 def test_normalize_unknown_returns_default():
     assert normalize("автомойка") == "прочее"
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("Пекарня", "кондитерская"),
+        ("Бургерная", "фастфуд"),
+        ("Доставка еды", "фастфуд"),
+        ("Суши-бар", "ресторан"),
+    ],
+)
+def test_normalize_extended_horeca_aliases(raw, expected):
+    assert normalize(raw) == expected

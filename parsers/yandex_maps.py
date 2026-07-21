@@ -8,6 +8,7 @@
 5. По ID открываем yandex.ru/maps/org/<id>/?display-text=хотель — там телефон/сайт виден без WebGL
 """
 import asyncio
+import os
 import random
 import re
 from datetime import datetime
@@ -21,7 +22,12 @@ ORG_ID_RE = re.compile(r"/maps/org/(\d+)")
 CITIES = [
     "Симферополь", "Ялта", "Севастополь", "Евпатория", "Феодосия",
     "Керчь", "Алушта", "Судак", "Саки", "Бахчисарай",
-    "Коктебель", "Партенит", "Гурзуф",
+    "Джанкой", "Красноперекопск", "Армянск", "Белогорск", "Старый Крым",
+    "Щёлкино", "Черноморское", "Раздольное", "Кировское", "Нижнегорский",
+    "Советский", "Первомайское", "Коктебель", "Партенит", "Гурзуф",
+    "Алупка", "Симеиз", "Форос", "Ливадия", "Массандра", "Мисхор",
+    "Новый Свет", "Орджоникидзе", "Морское", "Рыбачье", "Малореченское",
+    "Солнечногорское", "Николаевка", "Балаклава",
 ]
 
 # Категории берём шире — в выдачу попадает всё схожее
@@ -37,6 +43,11 @@ QUERIES = [
     ("пиццерия {city}", "пиццерия"),
     ("кондитерская {city}", "кондитерская"),
     ("фастфуд {city}", "фастфуд"),
+    ("пекарня {city}", "кондитерская"),
+    ("бургерная {city}", "фастфуд"),
+    ("шаурма {city}", "фастфуд"),
+    ("суши {city}", "ресторан"),
+    ("доставка еды {city}", "фастфуд"),
 ]
 
 EXTRA_QUERIES_GLOBAL = [
@@ -45,8 +56,10 @@ EXTRA_QUERIES_GLOBAL = [
 ]
 
 
-async def _scroll_sidebar(page, n: int = 12):
-    """Подгружаем все сниппеты левой панели."""
+async def _scroll_sidebar(page, n: int = 30):
+    """Скроллить до стабилизации числа карточек или достижения лимита."""
+    previous_count = -1
+    stable_rounds = 0
     for _ in range(n):
         try:
             await page.evaluate(
@@ -62,6 +75,17 @@ async def _scroll_sidebar(page, n: int = 12):
         except Exception:
             pass
         await page.wait_for_timeout(700)
+        try:
+            count = len(await page.query_selector_all(".search-snippet-view"))
+        except Exception:
+            count = previous_count
+        if count == previous_count:
+            stable_rounds += 1
+            if stable_rounds >= 3:
+                break
+        else:
+            stable_rounds = 0
+        previous_count = count
 
 
 async def _has_captcha(page) -> bool:
@@ -199,7 +223,9 @@ async def _extract_org_id_after_click(page) -> str:
     return ""
 
 
-async def _process_query(context, query_text: str, category: str, city: str):
+async def _process_query(
+    context, query_text: str, category: str, city: str, remaining: int = 0
+):
     page = await context.new_page()
     try:
         url = f"https://yandex.ru/maps/?text={quote_plus(query_text)}"
@@ -219,13 +245,21 @@ async def _process_query(context, query_text: str, category: str, city: str):
             print("  CAPTCHA, пропуск запроса")
             return 0
 
-        await _scroll_sidebar(page, n=10)
+        try:
+            per_query_limit = int(os.getenv("YANDEX_RESULTS_PER_QUERY", "100") or 100)
+            max_scrolls = int(os.getenv("YANDEX_MAX_SCROLLS", "30") or 30)
+        except ValueError:
+            per_query_limit, max_scrolls = 100, 30
+        if remaining:
+            per_query_limit = min(per_query_limit, remaining)
+
+        await _scroll_sidebar(page, n=max_scrolls)
 
         snippets = await page.query_selector_all(".search-snippet-view")
         print(f"  сниппетов: {len(snippets)}")
 
         added = 0
-        for i, sn in enumerate(snippets[:30]):
+        for i, sn in enumerate(snippets[:per_query_limit]):
             try:
                 # имя из сниппета
                 name = ""
@@ -254,6 +288,7 @@ async def _process_query(context, query_text: str, category: str, city: str):
 
                 # клик по сниппету → URL уходит на /maps/org/<id>
                 details = {"phone": "", "website": "", "email": ""}
+                org_id = ""
                 try:
                     await sn.scroll_into_view_if_needed()
                     await sn.click(timeout=4000)
@@ -272,7 +307,13 @@ async def _process_query(context, query_text: str, category: str, city: str):
                     "email": details["email"],
                     "website": details["website"],
                     "category": category,
+                    "raw_category": category,
+                    "matched_query": query_text,
                     "source": "Я.Карты",
+                    "source_id": org_id,
+                    "source_url": f"https://yandex.ru/maps/org/{org_id}/" if org_id else url,
+                    "confidence": "0.95" if org_id else "0.65",
+                    "quality_flags": "" if org_id else "missing_source_id|manual_review",
                     "parsed_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
                 }):
                     added += 1
@@ -294,22 +335,39 @@ async def run(context):
     print("\n=== Я.Карты ===")
     total = 0
 
-    for q_tmpl, category in QUERIES:
-        for city in CITIES:
+    try:
+        max_cities = int(os.getenv("MAX_CITIES") or os.getenv("YANDEX_MAX_CITIES") or "0")
+        max_queries = int(os.getenv("MAX_QUERIES_PER_SOURCE") or os.getenv("YANDEX_MAX_QUERIES") or "0")
+        max_items = int(os.getenv("MAX_ITEMS_PER_SOURCE") or os.getenv("YANDEX_MAX_ITEMS") or "0")
+    except ValueError:
+        max_cities = max_queries = max_items = 0
+
+    cities = CITIES[:max_cities or None]
+    queries = QUERIES[:max_queries or None]
+    for q_tmpl, category in queries:
+        for city in cities:
+            if max_items and total >= max_items:
+                break
             q = q_tmpl.format(city=city)
             print(f"\n[Я.Карты] {q}")
             try:
-                added = await _process_query(context, q, category, city)
+                remaining = max(0, max_items - total) if max_items else 0
+                added = await _process_query(context, q, category, city, remaining)
                 total += added
                 print(f"  + {added}")
             except Exception as e:
                 print(f"  CRIT: {e}")
             await asyncio.sleep(random.uniform(2.5, 5.0))
+        if max_items and total >= max_items:
+            break
 
-    for q, category, city in EXTRA_QUERIES_GLOBAL:
+    for q, category, city in EXTRA_QUERIES_GLOBAL if not max_queries else []:
+        if max_items and total >= max_items:
+            break
         print(f"\n[Я.Карты] {q}")
         try:
-            added = await _process_query(context, q, category, city)
+            remaining = max(0, max_items - total) if max_items else 0
+            added = await _process_query(context, q, category, city, remaining)
             total += added
             print(f"  + {added}")
         except Exception as e:
@@ -317,3 +375,4 @@ async def run(context):
         await asyncio.sleep(random.uniform(3.0, 5.0))
 
     print(f"\n[Я.Карты] всего новых: {total}")
+    return total

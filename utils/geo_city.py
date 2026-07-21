@@ -22,7 +22,6 @@ CITY_BBOXES: list[tuple[str, float, float, float, float]] = [
     ("Кореиз",       44.430, 44.460, 34.085, 34.115),
     ("Ялта",         44.435, 44.535, 34.115, 34.270),
     # Алушта (Алушта, Малореченское, Солнечногорское, Рыбачье, Семидворье)
-    ("Малореречен.", 44.733, 44.770, 34.690, 34.730),  # короткое — нормализуем ниже
     ("Малореченское",44.733, 44.770, 34.690, 34.730),
     ("Солнечногорское",44.770, 44.800, 34.625, 34.665),
     ("Рыбачье",      44.795, 44.830, 34.565, 34.605),
@@ -72,8 +71,23 @@ CITY_BBOXES: list[tuple[str, float, float, float, float]] = [
     ("Любимовка",    44.685, 44.715, 33.555, 33.605),
     ("Кацивели",     44.395, 44.420, 33.970, 34.005),
     ("Понизовка",    44.405, 44.430, 33.870, 33.905),
-    ("Береговое (Феод.)",45.060, 45.095, 35.310, 35.355),
 ]
+
+CITY_ALIASES = {
+    "малореречен.": "Малореченское",
+    "малореченское": "Малореченское",
+    "береговое (феод.)": "Береговое",
+    "севастополь г": "Севастополь",
+    "г. севастополь": "Севастополь",
+}
+
+
+def normalize_city_name(value: str) -> str:
+    """Канонизировать известные сокращения, не уничтожая неизвестные посёлки."""
+    cleaned = " ".join((value or "").strip().split())
+    if not cleaned:
+        return ""
+    return CITY_ALIASES.get(cleaned.lower(), cleaned)
 
 
 def detect_city_by_coords(lat: Optional[float], lon: Optional[float]) -> str:
@@ -81,7 +95,7 @@ def detect_city_by_coords(lat: Optional[float], lon: Optional[float]) -> str:
         return ""
     for city, lat_min, lat_max, lon_min, lon_max in CITY_BBOXES:
         if lat_min <= lat <= lat_max and lon_min <= lon <= lon_max:
-            return city
+            return normalize_city_name(city)
     # точка в Крыму, но не в одном из bbox — большой район
     if 44.0 <= lat <= 46.5 and 32.0 <= lon <= 37.0:
         return ""

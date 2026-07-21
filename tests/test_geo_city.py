@@ -1,5 +1,5 @@
 """Тесты определения города по координатам."""
-from utils.geo_city import detect_city_by_coords
+from utils.geo_city import CITY_BBOXES, detect_city_by_coords, normalize_city_name
 
 
 def test_yalta_center():
@@ -24,5 +24,15 @@ def test_open_sea_returns_empty():
 
 def test_none_returns_empty():
     assert detect_city_by_coords(None, None) == ""
+
+
+def test_city_aliases_are_canonical():
+    assert normalize_city_name("Малореречен.") == "Малореченское"
+    assert normalize_city_name("  г. Севастополь ") == "Севастополь"
+
+
+def test_exact_duplicate_bboxes_do_not_shadow_each_other():
+    boxes = [(lat_min, lat_max, lon_min, lon_max) for _, lat_min, lat_max, lon_min, lon_max in CITY_BBOXES]
+    assert len(boxes) == len(set(boxes))
     assert detect_city_by_coords(44.5, None) == ""
     assert detect_city_by_coords(None, 34.1) == ""

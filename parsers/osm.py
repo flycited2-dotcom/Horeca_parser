@@ -5,16 +5,18 @@ amenity=restaurant|cafe|fast_food|bar|pub|nightclub|food_court.
 В тегах напрямую: name, phone, email, website, addr:*.
 """
 import json
+import os
 import re
 from datetime import datetime
-from urllib.parse import urlparse
+from urllib.parse import urlencode
 from urllib.request import Request
 
 from utils.http_retry import http_request
 from urllib.error import URLError, HTTPError
 
 from utils.storage import save_item
-from utils.geo_city import detect_city_by_coords
+from utils.geo_city import detect_city_by_coords, normalize_city_name
+from utils.crimea_boundary import is_in_crimea
 
 OVERPASS_ENDPOINTS = [
     "https://overpass-api.de/api/interpreter",
@@ -22,15 +24,18 @@ OVERPASS_ENDPOINTS = [
     "https://lz4.overpass-api.de/api/interpreter",
 ]
 
-# Полигон: Крымский полуостров + Севастополь, с запасом
-BBOX = "44.0,32.0,46.5,37.0"
+# Overpass быстрее и надёжнее отдаёт bbox, чем тяжёлый area-query. После ответа
+# каждая точка обязательно проходит локальный point-in-polygon по контуру OSM.
+BBOX = "44.35,32.45,46.20,36.70"
+
+AMENITY_RE = "restaurant|cafe|fast_food|bar|pub|nightclub|food_court|biergarten|ice_cream"
+SHOP_RE = "bakery|confectionery|pastry|coffee"
 
 QUERY = f"""
 [out:json][timeout:90];
 (
-  node["amenity"~"^(restaurant|cafe|fast_food|bar|pub|nightclub|food_court)$"]({BBOX});
-  way["amenity"~"^(restaurant|cafe|fast_food|bar|pub|nightclub|food_court)$"]({BBOX});
-  relation["amenity"~"^(restaurant|cafe|fast_food|bar|pub|nightclub|food_court)$"]({BBOX});
+  nwr["amenity"~"^({AMENITY_RE})$"]({BBOX});
+  nwr["shop"~"^({SHOP_RE})$"]({BBOX});
 );
 out center tags;
 """
@@ -51,6 +56,15 @@ CATEGORY_MAP = {
     "pub": "паб",
     "nightclub": "клуб",
     "food_court": "фудкорт",
+    "biergarten": "бар",
+    "ice_cream": "кондитерская",
+}
+
+SHOP_CATEGORY_MAP = {
+    "bakery": "кондитерская",
+    "confectionery": "кондитерская",
+    "pastry": "кондитерская",
+    "coffee": "кофейня",
 }
 
 # amenity=cafe с cuisine=coffee_shop — точнее относить к кофейне, чем к кафе.
@@ -81,8 +95,8 @@ def _detect_city(tags: dict, lat: float | None = None, lon: float | None = None)
         if v:
             for c in CITY_HINTS:
                 if c.lower() in v.lower():
-                    return c
-            return v
+                    return normalize_city_name(c)
+            return normalize_city_name(v)
     # 2. полный адрес как строка
     addr_full = tags.get("addr:full") or tags.get("address") or ""
     for c in CITY_HINTS:
@@ -122,7 +136,18 @@ def _category(tags: dict) -> str:
     amenity = tags.get("amenity")
     if amenity and amenity in CATEGORY_MAP:
         return CATEGORY_MAP[amenity]
+    shop = tags.get("shop")
+    if shop and shop in SHOP_CATEGORY_MAP:
+        return SHOP_CATEGORY_MAP[shop]
     return "прочее"
+
+
+def _raw_category(tags: dict) -> str:
+    if tags.get("amenity"):
+        return f"amenity={tags['amenity']}"
+    if tags.get("shop"):
+        return f"shop={tags['shop']}"
+    return ""
 
 
 def _website(tags: dict) -> str:
@@ -153,12 +178,12 @@ def _phone(tags: dict) -> str:
 
 
 def _fetch_overpass() -> list:
-    body = QUERY.encode("utf-8")
+    body = urlencode({"data": QUERY}).encode("utf-8")
     last_err = None
     for url in OVERPASS_ENDPOINTS:
         try:
             req = Request(
-                url, data=b"data=" + body,
+                url, data=body,
                 headers={"User-Agent": "horeca_parser/1.0", "Content-Type": "application/x-www-form-urlencoded"},
                 method="POST",
             )
@@ -169,8 +194,7 @@ def _fetch_overpass() -> list:
             print(f"  [OSM] {url} fail: {e}")
             last_err = e
             continue
-    print(f"  [OSM] все эндпоинты упали, последняя ошибка: {last_err}")
-    return []
+    raise RuntimeError(f"OSM: все Overpass endpoints недоступны: {last_err}")
 
 
 async def run(context):
@@ -180,6 +204,12 @@ async def run(context):
     print(f"  получено объектов: {len(elements)}")
 
     added = 0
+    outside = 0
+    missing_coords = 0
+    try:
+        max_items = int(os.getenv("OSM_MAX_ITEMS") or os.getenv("MAX_ITEMS_PER_SOURCE") or "0")
+    except ValueError:
+        max_items = 0
     for el in elements:
         tags = el.get("tags") or {}
         name = tags.get("name") or tags.get("name:ru") or tags.get("operator") or ""
@@ -191,6 +221,15 @@ async def run(context):
         if lat is None and "center" in el:
             lat = el["center"].get("lat")
             lon = el["center"].get("lon")
+        if lat is None or lon is None:
+            missing_coords += 1
+            continue
+        if not is_in_crimea(lat, lon):
+            outside += 1
+            continue
+        osm_type = str(el.get("type") or "node")
+        osm_id = str(el.get("id") or "")
+        raw_category = _raw_category(tags)
         item = {
             "city": _detect_city(tags, lat, lon),
             "name": name,
@@ -199,10 +238,21 @@ async def run(context):
             "email": _email(tags),
             "website": _website(tags),
             "category": _category(tags),
+            "raw_category": raw_category,
             "source": "OSM",
+            "source_id": f"{osm_type}:{osm_id}" if osm_id else "",
+            "source_url": f"https://www.openstreetmap.org/{osm_type}/{osm_id}" if osm_id else "",
+            "latitude": str(lat),
+            "longitude": str(lon),
+            "confidence": "0.98" if tags.get("amenity") else "0.82",
+            "quality_flags": "",
             "parsed_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
         }
         if save_item(item):
             added += 1
+            if max_items and added >= max_items:
+                print(f"  [OSM] достигнут лимит {max_items}")
+                break
 
-    print(f"\n[OSM] добавлено: {added}")
+    print(f"\n[OSM] добавлено: {added}; вне полуострова: {outside}; без координат: {missing_coords}")
+    return added
