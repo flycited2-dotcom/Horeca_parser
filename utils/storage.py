@@ -6,11 +6,29 @@ from datetime import datetime
 
 from utils.categories import normalize as normalize_category
 from utils import dedup, progress
+from utils.csv_safety import neutralize_csv_formula
+from utils.entity_resolution import (
+    CONTACT_FIELDS,
+    canonicalize_cluster,
+    cluster_rows,
+    normalize_name as _entity_normalize_name,
+    observation_identity,
+    provenance_for_rows,
+)
 
 FIELDS = [
     "city", "name", "client_type", "category",
     "address", "phone", "email", "website", "social",
     "comment", "source", "parsed_at",
+    # Stable entity/observation metadata.  Existing consumers can continue
+    # reading the original first 12 columns unchanged.
+    "entity_id", "observation_id", "source_id", "source_url",
+    "latitude", "longitude", "raw_category", "matched_query",
+    "confidence", "quality_flags", "sources", "provenance",
+    "first_seen", "last_seen",
+    # Flattened alternatives retained across sources/pages.  The singular
+    # fields above remain the preferred values used by existing consumers.
+    "all_phones", "all_emails", "all_websites", "all_socials",
 ]
 
 OUTPUT_DIR = "output"
@@ -58,30 +76,84 @@ def _clean(value: str) -> str:
     return s
 
 
+def _csv_safe_row(row: dict) -> dict:
+    """Neutralize spreadsheet formulas at the serialization boundary."""
+    return {
+        field: neutralize_csv_formula(str(row.get(field) or ""))
+        for field in FIELDS
+    }
+
+
 def _key(item):
-    return f"{item.get('name','').lower().strip()}|{item.get('city','').lower().strip()}"
+    """Per-source observation identity (never an entity-level name/city key)."""
+    return observation_identity(item)
+
+
+def _prepare_item(item: dict) -> dict:
+    """Clean an observation and attach persistent/provenance metadata."""
+    raw = dict(item)
+    # Accept legacy parser keys while all sources migrate to the explicit
+    # latitude/longitude schema.
+    if raw.get("latitude") in (None, "") and raw.get("lat") not in (None, ""):
+        raw["latitude"] = raw.get("lat")
+    if raw.get("longitude") in (None, "") and raw.get("lon") not in (None, ""):
+        raw["longitude"] = raw.get("lon")
+
+    state = dedup.touch_observation(raw)
+    raw["observation_id"] = state["observation_id"]
+    raw["first_seen"] = raw.get("first_seen") or state["first_seen"]
+    raw["last_seen"] = state["last_seen"]
+    raw["sources"] = raw.get("sources") or raw.get("source", "")
+    for multi_field, primary_field in {
+        "all_phones": "phone",
+        "all_emails": "email",
+        "all_websites": "website",
+        "all_socials": "social",
+    }.items():
+        if not raw.get(multi_field) and raw.get(primary_field):
+            raw[multi_field] = raw[primary_field]
+
+    cleaned = {field: _clean(raw.get(field, "")) for field in FIELDS}
+    if cleaned.get("phone"):
+        cleaned["phone"] = normalize_phone(cleaned["phone"])
+    if not cleaned.get("client_type"):
+        cleaned["client_type"] = normalize_category(cleaned.get("category", ""))
+    cleaned["provenance"] = provenance_for_rows([cleaned])
+    return cleaned
+
+
+def _merge_same_observation(existing: dict, incoming: dict) -> bool:
+    """Update an in-run duplicate instead of dropping richer values."""
+    merged = canonicalize_cluster([existing, incoming], FIELDS)
+    # It is still one source observation, not a canonical cross-source row.
+    merged["entity_id"] = existing.get("entity_id", "")
+    merged["observation_id"] = existing["observation_id"]
+    merged["source"] = existing.get("source") or incoming.get("source", "")
+    merged["source_id"] = existing.get("source_id") or incoming.get("source_id", "")
+    merged["source_url"] = existing.get("source_url") or incoming.get("source_url", "")
+    merged["sources"] = existing.get("sources") or incoming.get("sources", "")
+    changed = any(existing.get(field, "") != merged.get(field, "") for field in FIELDS)
+    if changed:
+        existing.clear()
+        existing.update(merged)
+    return changed
 
 
 def save_item(item):
     global _rows
     if not item.get("name"):
         return False
-    k = _key(item)
-    # in-memory дубль внутри текущего процесса
+    cleaned = _prepare_item(item)
+    k = cleaned["observation_id"]
+    # A duplicate observation inside this process may be richer (for example,
+    # the same Yandex card found by two queries).  Merge it in place instead of
+    # discarding it.  Different sources always have different observation ids.
     if k in _seen:
-        return False
-    # persistent дубль через SQLite — переживает рестарт парсера
-    if not dedup.mark_seen(item.get("name", ""), item.get("city", ""),
-                            item.get("source", "")):
-        _seen.add(k)
+        existing = next((row for row in _rows if row.get("observation_id") == k), None)
+        if existing is not None and _merge_same_observation(existing, cleaned):
+            _rewrite_all()
         return False
     _seen.add(k)
-
-    cleaned = {k_: _clean(item.get(k_, "")) for k_ in FIELDS}
-    if cleaned.get("phone"):
-        cleaned["phone"] = normalize_phone(cleaned["phone"])
-    if not cleaned.get("client_type"):
-        cleaned["client_type"] = normalize_category(cleaned.get("category", ""))
 
     _rows.append(cleaned)
     _append_last()
@@ -116,7 +188,7 @@ def _append_last():
         if not _header_written:
             writer.writeheader()
             _header_written = True
-        writer.writerow(_rows[-1])
+        writer.writerow(_csv_safe_row(_rows[-1]))
 
 
 def _rewrite_all():
@@ -131,7 +203,7 @@ def _rewrite_all():
             extrasaction="ignore", restval="",
         )
         writer.writeheader()
-        writer.writerows(_rows)
+        writer.writerows(_csv_safe_row(row) for row in _rows)
     _header_written = True
 
 
@@ -148,67 +220,36 @@ def get_output_file():
     return OUTPUT_FILE
 
 
-_NAME_NORMALIZE_RE = re.compile(r"[^\w\s]", re.UNICODE)
-_WS_RE = re.compile(r"\s+")
-
-
 def _normalize_name(name: str) -> str:
-    """Жёстко нормализуем имя для сопоставления записей из разных источников.
-    'Отель «Ялта», 4*' → 'отель ялта 4'.
-    """
-    if not name:
-        return ""
-    s = name.lower()
-    s = _NAME_NORMALIZE_RE.sub(" ", s)
-    s = _WS_RE.sub(" ", s).strip()
-    return s
+    """Backward-compatible alias for the shared entity normalizer."""
+    return _entity_normalize_name(name)
 
 
-_MERGE_FIELDS = ("phone", "email", "website", "address", "social")
-# Чем выше score источника — тем приоритетнее его данные при совпадениях.
-_SOURCE_PRIORITY = {
-    "OSM": 5,
-    "Я.Карты": 3,
-    "VK": 2,
-    "Crawler": 1,
-}
+_MERGE_FIELDS = CONTACT_FIELDS
 
 
 def cross_source_merge() -> int:
-    """Сшиваем записи разных источников с похожими именами в одном городе.
-    Берём недостающие поля у записи с наивысшим source priority.
-    Возвращаем число обогащённых ячеек.
-    """
-    groups: dict[tuple[str, str], list[dict]] = {}
-    for r in _rows:
-        norm = _normalize_name(r.get("name", ""))
-        if not norm:
-            continue
-        city = (r.get("city") or "").lower().strip()
-        groups.setdefault((norm, city), []).append(r)
+    """Enrich observations only after conservative entity resolution.
 
+    Every per-source row remains in the raw result.  Missing contacts are
+    copied from the canonical cluster and all source/value provenance is kept.
+    Name/city alone never forms a cluster.
+    """
     enriched = 0
-    for rows in groups.values():
-        if len(rows) < 2:
-            continue
-        # сортируем по приоритету источника убыванию
-        rows_sorted = sorted(
-            rows,
-            key=lambda r: _SOURCE_PRIORITY.get(r.get("source", ""), 0),
-            reverse=True,
-        )
-        for r in rows:
-            for f in _MERGE_FIELDS:
-                if r.get(f):
+    metadata_changed = False
+    for rows in cluster_rows(_rows):
+        canonical = canonicalize_cluster(rows, FIELDS)
+        for row in rows:
+            for field in _MERGE_FIELDS:
+                if row.get(field) or not canonical.get(field):
                     continue
-                for donor in rows_sorted:
-                    if donor is r:
-                        continue
-                    val = donor.get(f)
-                    if val:
-                        r[f] = val
-                        enriched += 1
-                        break
-    if enriched:
+                row[field] = canonical[field]
+                enriched += 1
+            for field in ("entity_id", "sources", "provenance", "first_seen", "last_seen"):
+                value = canonical.get(field, "")
+                if value and row.get(field) != value:
+                    row[field] = value
+                    metadata_changed = True
+    if enriched or metadata_changed:
         _rewrite_all()
     return enriched

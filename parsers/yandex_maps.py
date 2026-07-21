@@ -124,7 +124,20 @@ async def _scrape_org_page(context, org_id: str) -> dict:
     """Открыть /maps/org/<id>/ напрямую: телефон/сайт/email видны без WebGL.
     В headed/xvfb-режиме телефон может быть скрыт за «Показать» — раскрываем.
     """
-    out = {"phone": "", "website": "", "email": ""}
+    out = {
+        "phone": "", "website": "", "email": "",
+        "all_phones": "", "all_websites": "", "all_emails": "",
+    }
+    phones: list[str] = []
+    emails: list[str] = []
+    websites: list[str] = []
+
+    def add_unique(target: list[str], value: str) -> None:
+        clean = (value or "").strip()
+        if clean and clean.casefold().rstrip("/") not in {
+            item.casefold().rstrip("/") for item in target
+        }:
+            target.append(clean)
     page = await context.new_page()
     try:
         url = f"https://yandex.ru/maps/org/{org_id}/"
@@ -152,27 +165,24 @@ async def _scrape_org_page(context, org_id: str) -> dict:
                     "[class*='card-phones']", "[class*='phones-item__text']",
                     "[class*='_phone']"]:
             try:
-                el = await page.query_selector(sel)
-                if not el:
-                    continue
-                if sel.startswith("a"):
-                    href = await el.get_attribute("href") or ""
-                    out["phone"] = href.replace("tel:", "").strip()
-                else:
-                    out["phone"] = (await el.inner_text()).strip()
-                if out["phone"]:
-                    break
+                for el in await page.query_selector_all(sel):
+                    if sel.startswith("a"):
+                        href = await el.get_attribute("href") or ""
+                        add_unique(phones, href.replace("tel:", "").strip())
+                    else:
+                        add_unique(phones, (await el.inner_text()).strip())
             except Exception:
                 continue
+        out["phone"] = phones[0] if phones else ""
 
         # email
         try:
-            em = await page.query_selector("a[href^='mailto:']")
-            if em:
+            for em in await page.query_selector_all("a[href^='mailto:']"):
                 href = await em.get_attribute("href") or ""
-                out["email"] = href.replace("mailto:", "").split("?")[0].strip()
+                add_unique(emails, href.replace("mailto:", "").split("?")[0].strip())
         except Exception:
             pass
+        out["email"] = emails[0] if emails else ""
 
         # website (не yandex)
         try:
@@ -186,10 +196,13 @@ async def _scrape_org_page(context, org_id: str) -> dict:
                     continue
                 from urllib.parse import urlsplit, urlunsplit
                 sp = urlsplit(href)
-                out["website"] = urlunsplit((sp.scheme, sp.netloc, sp.path, "", ""))
-                break
+                add_unique(
+                    websites,
+                    urlunsplit((sp.scheme, sp.netloc, sp.path, "", "")),
+                )
         except Exception:
             pass
+        out["website"] = websites[0] if websites else ""
 
         # fallback на innerText — иногда телефон есть только текстом
         if not out["phone"]:
@@ -198,8 +211,12 @@ async def _scrape_org_page(context, org_id: str) -> dict:
                 m = re.search(r"\+7[\s\-\(\)\d]{10,18}|8[\s\-\(\)\d]{10,18}", txt)
                 if m:
                     out["phone"] = m.group(0)
+                    add_unique(phones, out["phone"])
             except Exception:
                 pass
+        out["all_phones"] = " | ".join(phones)
+        out["all_emails"] = " | ".join(emails)
+        out["all_websites"] = " | ".join(websites)
     finally:
         try:
             await page.close()
@@ -287,7 +304,10 @@ async def _process_query(
                             break
 
                 # клик по сниппету → URL уходит на /maps/org/<id>
-                details = {"phone": "", "website": "", "email": ""}
+                details = {
+                    "phone": "", "website": "", "email": "",
+                    "all_phones": "", "all_websites": "", "all_emails": "",
+                }
                 org_id = ""
                 try:
                     await sn.scroll_into_view_if_needed()
@@ -306,6 +326,9 @@ async def _process_query(
                     "phone": details["phone"],
                     "email": details["email"],
                     "website": details["website"],
+                    "all_phones": details["all_phones"],
+                    "all_emails": details["all_emails"],
+                    "all_websites": details["all_websites"],
                     "category": category,
                     "raw_category": category,
                     "matched_query": query_text,

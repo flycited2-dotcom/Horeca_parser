@@ -26,11 +26,13 @@ def isolated_storage(monkeypatch):
     monkeypatch.setattr(storage, "_seen", set())
     monkeypatch.setattr(storage, "_header_written", False)
 
-    # mock persistent dedup, чтобы не лезть в реальный SQLite
+    # Изолируем persistent observation state в том же temp-каталоге.
     from utils import dedup
-    monkeypatch.setattr(dedup, "mark_seen", lambda *a, **kw: True)
+    dedup.close()
+    monkeypatch.setattr(dedup, "DEDUP_PATH", os.path.join(tmpdir, "dedup.db"))
 
     yield storage, out
+    dedup.close()
 
 
 def _read(path):
@@ -55,10 +57,10 @@ def test_header_written_once(isolated_storage):
     storage, out = isolated_storage
     storage.save_item({"name": "A", "city": "Ялта", "source": "test"})
     storage.save_item({"name": "B", "city": "Ялта", "source": "test"})
-    with open(out, encoding="utf-8-sig") as f:
-        text = f.read()
-    # Header `city` встречается ровно один раз в первой строке файла
-    assert text.count("city") == 1, f"Header дублируется:\n{text}"
+    with open(out, encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.reader(f, delimiter=";"))
+    assert rows[0] == storage.FIELDS
+    assert sum(row == storage.FIELDS for row in rows) == 1
 
 
 def test_rewrite_all_preserves_single_header(isolated_storage):
@@ -74,6 +76,7 @@ def test_rewrite_all_preserves_single_header(isolated_storage):
 
     rows = _read(out)
     assert len(rows) == 3
-    with open(out, encoding="utf-8-sig") as f:
-        text = f.read()
-    assert text.count("city") == 1, f"Header дублируется:\n{text}"
+    with open(out, encoding="utf-8-sig", newline="") as f:
+        raw_rows = list(csv.reader(f, delimiter=";"))
+    assert raw_rows[0] == storage.FIELDS
+    assert sum(row == storage.FIELDS for row in raw_rows) == 1

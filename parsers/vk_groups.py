@@ -85,6 +85,8 @@ NEGATIVE_TERMS = (
 def _maybe_alert_token_dead(error: dict) -> None:
     """Шлёт TG-алерт один раз за прогон, если ошибка VK означает invalid token."""
     global _token_alert_sent
+    if os.getenv("DRY_RUN", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return
     if _token_alert_sent:
         return
     code = error.get("error_code")
@@ -231,12 +233,39 @@ def _pick_email(contacts: list, description: str, site_domain: str) -> str:
     return best if best_score >= 0 else ""
 
 
+def _all_emails(contacts: list, description: str) -> list[str]:
+    values = [str(c.get("email") or "").strip() for c in contacts or []]
+    values.extend(EMAIL_RE.findall(description or ""))
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        low = value.casefold()
+        if not value or "@" not in value or any(block in low for block in EMAIL_BLOCKLIST):
+            continue
+        if low not in seen:
+            seen.add(low)
+            result.append(value)
+    return result
+
+
 def _pick_phone(contacts: list) -> str:
     for c in contacts or []:
         p = (c.get("phone") or "").strip()
         if p:
             return normalize_phone(p)
     return ""
+
+
+def _all_phones(contacts: list) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for contact in contacts or []:
+        value = normalize_phone(str(contact.get("phone") or "").strip())
+        identity = re.sub(r"\D", "", value)
+        if value and identity and identity not in seen:
+            seen.add(identity)
+            result.append(value)
+    return result
 
 
 async def run(context):
@@ -336,6 +365,10 @@ async def run(context):
                 "email": email,
                 "website": site,
                 "social": social,
+                "all_phones": " | ".join(_all_phones(contacts)),
+                "all_emails": " | ".join(_all_emails(contacts, desc)),
+                "all_websites": site,
+                "all_socials": social,
                 "category": _category_for(g, matched_queries),
                 "raw_category": activity,
                 "matched_query": " | ".join(matched_queries),

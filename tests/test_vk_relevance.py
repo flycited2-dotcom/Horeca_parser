@@ -1,3 +1,4 @@
+from parsers import vk_groups
 from parsers.vk_groups import _category_for, _group_relevance, _pick_address
 
 
@@ -23,3 +24,12 @@ def test_vk_address_is_extracted():
 
 def test_query_falls_back_to_category():
     assert _category_for({"activity": "Сообщество"}, ["пиццерия"]) == "пиццерия"
+
+
+def test_dry_run_never_emits_invalid_token_alert(monkeypatch):
+    monkeypatch.setenv("DRY_RUN", "1")
+    vk_groups._token_alert_sent = False
+    vk_groups._maybe_alert_token_dead(
+        {"error_code": 5, "error_msg": "invalid access token"}
+    )
+    assert vk_groups._token_alert_sent is False

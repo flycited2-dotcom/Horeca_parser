@@ -150,31 +150,50 @@ def _raw_category(tags: dict) -> str:
     return ""
 
 
+def _tag_values(tags: dict, keys: tuple[str, ...]) -> list[str]:
+    values: list[str] = []
+    seen: set[str] = set()
+    for key in keys:
+        for value in str(tags.get(key) or "").split(";"):
+            clean = value.strip()
+            identity = clean.casefold()
+            if clean and identity not in seen:
+                seen.add(identity)
+                values.append(clean)
+    return values
+
+
+def _websites(tags: dict) -> list[str]:
+    values = _tag_values(tags, ("website", "contact:website", "url"))
+    return [value if value.startswith(("http://", "https://")) else "https://" + value
+            for value in values]
+
+
 def _website(tags: dict) -> str:
-    for k in ("website", "contact:website", "url"):
-        v = tags.get(k)
-        if v:
-            v = v.strip()
-            if not v.startswith("http"):
-                v = "https://" + v
-            return v
-    return ""
+    values = _websites(tags)
+    return values[0] if values else ""
 
 
 def _email(tags: dict) -> str:
-    for k in ("email", "contact:email"):
-        v = tags.get(k)
-        if v:
-            return v.split(";")[0].strip()
-    return ""
+    values = _tag_values(tags, ("email", "contact:email"))
+    return values[0] if values else ""
+
+
+def _emails(tags: dict) -> list[str]:
+    return _tag_values(tags, ("email", "contact:email"))
 
 
 def _phone(tags: dict) -> str:
-    for k in ("phone", "contact:phone", "phone:mobile", "contact:mobile"):
-        v = tags.get(k)
-        if v:
-            return _normalize_phone(v.split(";")[0])
-    return ""
+    values = _phones(tags)
+    return values[0] if values else ""
+
+
+def _phones(tags: dict) -> list[str]:
+    values = _tag_values(
+        tags,
+        ("phone", "contact:phone", "phone:mobile", "contact:mobile"),
+    )
+    return [_normalize_phone(value) for value in values]
 
 
 def _fetch_overpass() -> list:
@@ -237,6 +256,9 @@ async def run(context):
             "phone": _phone(tags),
             "email": _email(tags),
             "website": _website(tags),
+            "all_phones": " | ".join(_phones(tags)),
+            "all_emails": " | ".join(_emails(tags)),
+            "all_websites": " | ".join(_websites(tags)),
             "category": _category(tags),
             "raw_category": raw_category,
             "source": "OSM",
