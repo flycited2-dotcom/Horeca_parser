@@ -1,5 +1,3 @@
-import asyncio
-
 from parsers import yandex_maps
 
 
@@ -44,43 +42,33 @@ def test_extract_org_id_rejects_digits_in_slug_and_short_ids():
     assert yandex_maps._extract_org_id("https://yandex.ru/maps/org/cafe/23/") == ""
 
 
-class _FakeElement:
-    def __init__(self, text):
-        self._text = text
-
-    async def inner_text(self):
-        return self._text
-
-
-class _FakeSnippet:
-    def __init__(self, name, address, hrefs):
-        self.name = name
-        self.address = address
-        self.hrefs = hrefs
-
-    async def query_selector(self, selector):
-        if "title" in selector.lower() or selector == "h3":
-            return _FakeElement(self.name) if self.name else None
-        if "address" in selector.lower():
-            return _FakeElement(self.address) if self.address else None
-        return None
-
-    async def eval_on_selector_all(self, selector, expression):
-        assert selector == "a[href]"
-        assert "element.href" in expression
-        return self.hrefs
-
-
 def test_snapshot_skips_broken_and_duplicate_cards_before_applying_limit():
-    snippets = [
-        _FakeSnippet("Без ссылки", "Адрес 0", []),
-        _FakeSnippet("Кафе 1", "Адрес 1", ["https://yandex.ru/maps/org/cafe/1000001/"]),
-        _FakeSnippet("Дубль", "Адрес 1", ["https://yandex.ru/maps/org/cafe/1000001/"]),
-        _FakeSnippet("Кафе 2", "Адрес 2", ["https://yandex.ru/maps/org/cafe/1000002/?ll=1"]),
-        _FakeSnippet("Кафе 3", "Адрес 3", ["https://yandex.ru/maps/org/cafe/1000003/"]),
+    rows = [
+        {"name": "Без ссылки", "address": "Адрес 0", "hrefs": []},
+        {
+            "name": "Кафе 1",
+            "address": "Адрес 1",
+            "hrefs": ["https://yandex.ru/maps/org/cafe/1000001/"],
+        },
+        {
+            "name": "Дубль",
+            "address": "Адрес 1",
+            "hrefs": ["https://yandex.ru/maps/org/cafe/1000001/"],
+        },
+        {
+            "name": "  Кафе   2 ",
+            "address": "  Адрес   2 ",
+            "hrefs": ["https://yandex.ru/maps/org/cafe/1000002/?ll=1#map"],
+        },
+        {
+            "name": "Кафе 3",
+            "address": "Адрес 3",
+            "hrefs": ["https://yandex.ru/maps/org/cafe/1000003/"],
+        },
     ]
 
-    result = asyncio.run(yandex_maps._snapshot_search_results(snippets, limit=2))
+    result = yandex_maps._normalize_search_snapshot(rows, limit=2)
 
     assert [item["org_id"] for item in result] == ["1000001", "1000002"]
     assert result[1]["source_url"] == "https://yandex.ru/maps/org/cafe/1000002/"
+    assert result[1]["name"] == "Кафе 2"
