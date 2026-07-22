@@ -29,6 +29,8 @@
 - найден синтаксически валидный публичный email, не попавший в blacklist;
 - confidence не ниже `OUTREACH_MIN_CONFIDENCE` (по умолчанию `0.70`);
 - нет жёстких признаков шума;
+- email не был получен только из слабого VK-наблюдения (такой контакт всегда
+  остаётся в `outreach_review.csv` до ручного подтверждения);
 - email ещё не занят другой, более качественной записью.
 
 Все исключения с причиной остаются в `outreach_review.csv`, а полный набор —
@@ -59,14 +61,24 @@ TEST_MODE: true,
 завершиться без добавления строк. Это не заменяется фактом загрузки файла в
 Drive.
 
+На 22 июля 2026 года это изменение подготовлено в отдельном локальном клоне
+`Email_horeca_send`: файл/типы переключены, `TEST_MODE=true`, approval
+проверяется до записи в лист рассылки, а `setupTriggers()` заблокирован в
+тестовом режиме. Telegram-команда `/sample` в TEST_MODE также принудительно
+отправляет только на `TEST_RECIPIENT`. Изменения пока не опубликованы, не
+развёрнуты в Apps Script и не создают триггеры; следующий шаг — draft PR и
+ручная приёмка в отдельной тестовой Drive-папке.
+
 ## Atomic handoff
 
 После сборки парсер публикует в `output/handoff/` неизменяемые копии файлов и
-атомарный `latest.json`. Handoff schema v2 содержит:
+атомарный `latest.json`. Handoff schema v3 содержит:
 
-- SHA-256 полного master и outreach-файлов;
+- SHA-256 полного master, outreach-файлов и отдельного quarantine;
 - `run_id`, число строк, состояние и причины ошибок;
-- отдельные idempotency keys для master и outreach;
+- отдельные idempotency keys для master, outreach и quarantine;
+- `quarantine.automation_eligible=false`; consumer не должен извлекать из
+  quarantine адресатов или crawler seed-ы;
 - `approved_for_send=false` и `auto_send_allowed=false`.
 
 Consumer должен проверять checksum, `state=ready_for_review`, отсутствие

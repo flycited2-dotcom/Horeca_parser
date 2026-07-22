@@ -105,16 +105,29 @@ email_finder — обогащённый result. Накопленные `master_a
 
 Дополнительно строятся:
 
+- `master_quarantine.csv` — широкие самостоятельные VK-кандидаты без
+  первичного food-сигнала; они сохранены для аудита, но не питают crawler,
+  outreach и автоматизацию. При сильном сопоставлении слабая VK-запись может
+  заполнить только отсутствующий контакт, никогда не заменяет контакт
+  OSM/Яндекс и всегда переводит объект в ручную проверку. Слабый VK-сайт не
+  может стать seed для crawler;
 - `outreach_ready.xlsx/.csv` — совместимый с `Email_horeca_send` список
   только целевых типов с валидным email и пройденным quality gate;
 - `outreach_review.csv` — всё исключённое с причиной;
-- `output/handoff/latest.json` — checksums, idempotency keys и неизменяемые
-  копии артефактов. Значение `approved_for_send` всегда `false`.
+- `output/handoff/latest.json` — schema v3, checksums, idempotency keys и
+  неизменяемые копии master, outreach и quarantine. Значение
+  `approved_for_send` всегда `false`.
 
 Общий контракт ограничений: `MAX_SOURCES`, `MAX_CITIES`,
 `MAX_QUERIES_PER_SOURCE`, `MAX_ITEMS_PER_SOURCE`; `0` означает без лимита.
 Пороги качества: `MIN_RECORDS_TOTAL` и `MIN_RECORDS_OSM/VK/YANDEX/CRAWLER`.
 Критичные источники перечисляются через `CRITICAL_SOURCES`.
+
+Яндекс дополнительно ограничен `YANDEX_MAX_DETAIL_REQUESTS=600` по умолчанию,
+кэширует повторные `org_id` внутри запуска и прекращает источник при
+CAPTCHA/серии ошибок. Для последовательного покрытия матрицы используйте
+`YANDEX_CITY_OFFSET` и `YANDEX_QUERY_OFFSET`; безопасный пример и порядок
+пакетов приведены в [RUNBOOK](docs/RUNBOOK.md).
 
 ## Тесты
 

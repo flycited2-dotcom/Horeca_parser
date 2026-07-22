@@ -68,10 +68,12 @@ DRY_RUN=1 ONLY_SOURCE=osm venv/bin/python main.py
 
 - `run_summary.json`: `status=ok`, `exit_code=0`;
 - `master_all.csv/.xlsx` существуют и содержат данные;
+- `master_quarantine.csv` содержит широкий VK-шум отдельно от рабочего master;
 - `outreach_ready.xlsx` и `outreach_review.csv` существуют (ready может быть
   пустым на маленьком OSM canary без email);
 - `handoff/latest.json`: `state=dry_run_review`,
-  `approved_for_send=false`;
+  `approved_for_send=false`, schema v3 и checksum неизменяемой копии
+  quarantine;
 - production `output/master_all.*` не изменился.
 
 Затем выполнить VK:
@@ -88,6 +90,33 @@ DRY_RUN=1 ONLY_SOURCE=yandex MAX_CITIES=1 MAX_QUERIES_PER_SOURCE=1 \
   MAX_ITEMS_PER_SOURCE=10 venv/bin/python main.py
 ```
 
+У Яндекса есть второй, независимый предел дорогих открытий карточек:
+`YANDEX_MAX_DETAIL_REQUESTS` (production default 600). Один и тот же `org_id`,
+попавший в несколько запросов, открывается один раз за процесс. Первая
+CAPTCHA/блокировка или серия ошибок открывает circuit breaker, источник
+заканчивается с ненулевым кодом, а доставка подавляется.
+
+## 4. Пакетный проход Яндекс.Карт
+
+Полная матрица содержит 39 городов × 16 запросов; один unlimited-запуск не
+является безопасным. Использовать прямоугольные пакеты и явные смещения:
+
+```bash
+ONLY_SOURCE=yandex AUTO_NOTIFY=0 AUTO_UPLOAD=0 SKIP_ENRICHMENT=1 \
+MAX_CITIES=2 MAX_QUERIES_PER_SOURCE=2 MAX_ITEMS_PER_SOURCE=40 \
+YANDEX_RESULTS_PER_QUERY=10 YANDEX_MAX_DETAIL_REQUESTS=40 \
+YANDEX_CITY_OFFSET=0 YANDEX_QUERY_OFFSET=0 \
+MIN_RECORDS_YANDEX=10 CRITICAL_SOURCES=yandex venv/bin/python main.py
+```
+
+Следующий пакет городов: `YANDEX_CITY_OFFSET=2`; после 38 перейти к следующей
+паре типов: `YANDEX_CITY_OFFSET=0 YANDEX_QUERY_OFFSET=2`. Допустимые начальные
+смещения: города `0..38`, запросы `0..15`; preflight отклоняет выход за
+диапазон до запуска Chromium. Повторы org ID не теряются и не создают лишний
+detail request. После каждого пакета проверить `stop=completed` или ожидаемый
+`detail_budget_exhausted`, exit code, master и журнал. При CAPTCHA пакет не
+перезапускать немедленно.
+
 Crawler и enrichment проверять на малом подготовленном input. Для разрешения
 enrichment в dry-run нужны обе настройки:
 
@@ -96,7 +125,11 @@ DRY_RUN=1 DRY_RUN_ENRICHMENT=1 SKIP_ENRICHMENT=0 \
   ENRICH_MAX_SITES=10 MAX_SOURCES=1 venv/bin/python main.py
 ```
 
-## 4. Полный ручной прогон
+Перед crawler обязательно заново собрать master текущей версией. Loader
+отбрасывает standalone VK-шум и сайт, подаренный слабым VK-наблюдением, до
+DNS/HTTP; `master_quarantine.csv` никогда не использовать как seed-файл.
+
+## 5. Полный ручной прогон
 
 Первый production-прогон выполнить без доставки:
 
@@ -113,7 +146,7 @@ failures в summary.
 После ручной проверки отдельно разрешить Telegram и Drive на тестовую папку.
 Только затем можно включать timer.
 
-## 5. Сбой и восстановление
+## 6. Сбой и восстановление
 
 - Не удалять `progress.json` вслепую. Сначала убедиться, что PID/процесс
   действительно отсутствует. Свежий `running` приводит к exit `75`; stale
@@ -124,10 +157,12 @@ failures в summary.
   парсере. Простая копия во время записи может быть неконсистентной.
 - Для повторной доставки использовать checksum/idempotency key из handoff, а
   не создавать новую рассылку для того же master.
+- Для аудита quarantine использовать run-specific файл и SHA-256 из handoff,
+  а не изменяемый `output/master_quarantine.csv`.
 - Backup считается рабочим только после тестового восстановления в отдельный
   каталог.
 
-## 6. Регулярная эксплуатация
+## 7. Регулярная эксплуатация
 
 - Настроить срок хранения journald; ограничить срок хранения raw
   result/enriched files.
