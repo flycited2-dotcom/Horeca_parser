@@ -34,6 +34,7 @@ from utils.net_safety import (
     resolve_public_host,
     validate_public_url,
 )
+from utils.quality import can_seed_crawler
 from parsers.email_finder import (
     pick_address,
     pick_address_from_html,
@@ -140,6 +141,8 @@ def _load_seeds_from_csv(path: str) -> list[str]:
                 if delim not in sample:
                     continue
                 for r in csv.DictReader(f, delimiter=delim):
+                    if not can_seed_crawler(r):
+                        continue
                     w = (r.get("website") or "").strip()
                     if not w:
                         continue

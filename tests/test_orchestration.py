@@ -1,6 +1,7 @@
 import asyncio
 import csv
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,6 +18,10 @@ CONFIG_KEYS = (
     "MIN_FREE_DISK_MB", "VK_TOKEN", "TG_BOT_TOKEN", "TG_CHAT_ID",
     "GDRIVE_FOLDER_ID", "GDRIVE_TOKEN", "GDRIVE_SERVICE_ACCOUNT",
     "ENRICH_MAX_SITES",
+    "YANDEX_CITY_OFFSET", "YANDEX_QUERY_OFFSET", "YANDEX_RESULTS_PER_QUERY",
+    "YANDEX_MAX_SCROLLS", "YANDEX_MAX_DETAIL_REQUESTS",
+    "YANDEX_MAX_CONSECUTIVE_FAILURES", "YANDEX_MAX_CAPTCHA_HITS",
+    "YANDEX_FAILURE_WINDOW", "YANDEX_FAILURE_RATIO", "YANDEX_MAX_EMPTY_RATIO",
 )
 
 
@@ -67,6 +72,33 @@ def test_preflight_requires_vk_token_for_vk_canary(monkeypatch, tmp_path):
     assert any("VK_TOKEN" in error for error in errors)
 
 
+def test_preflight_rejects_invalid_yandex_batch_before_browser(monkeypatch, tmp_path):
+    _clean_config(monkeypatch)
+    monkeypatch.setenv("ONLY_SOURCE", "yandex")
+    monkeypatch.setenv("YANDEX_CITY_OFFSET", "999")
+    config = main.RunConfig.from_env()
+
+    errors, warnings = main.preflight(
+        config, main._selected_sources(config), tmp_path
+    )
+
+    assert any("YANDEX_CITY_OFFSET" in error for error in errors)
+    assert any("Yandex limits" in warning for warning in warnings)
+
+
+def test_preflight_rejects_unparseable_yandex_limit(monkeypatch, tmp_path):
+    _clean_config(monkeypatch)
+    monkeypatch.setenv("ONLY_SOURCE", "yandex")
+    monkeypatch.setenv("YANDEX_MAX_DETAIL_REQUESTS", "many")
+    config = main.RunConfig.from_env()
+
+    errors, _warnings = main.preflight(
+        config, main._selected_sources(config), tmp_path
+    )
+
+    assert any("YANDEX_MAX_DETAIL_REQUESTS" in error for error in errors)
+
+
 def test_source_limit_adapter_restores_module_and_caps_items(monkeypatch):
     _clean_config(monkeypatch)
     monkeypatch.setenv("DRY_RUN", "1")
@@ -105,6 +137,37 @@ def test_source_limit_adapter_restores_module_and_caps_items(monkeypatch):
     assert module.save_item is original_save
 
 
+def test_dry_run_resolved_caps_reach_environment_reading_parser(monkeypatch):
+    _clean_config(monkeypatch)
+    monkeypatch.setenv("DRY_RUN", "1")
+    config = main.RunConfig.from_env()
+    observed = {}
+    module = SimpleNamespace(save_item=lambda _item: True)
+
+    async def runner(_context):
+        observed["cities"] = int(os.environ["MAX_CITIES"])
+        observed["queries"] = int(os.environ["MAX_QUERIES_PER_SOURCE"])
+        observed["items"] = int(os.environ["MAX_ITEMS_PER_SOURCE"])
+        observed["detail_limit"] = main.yandex_maps._new_run_state(
+            observed["items"]
+        ).detail_limit
+
+    spec = main.SourceSpec("Yandex", "yandex", runner, module)
+    stats = {"observed": 0, "limited": 0}
+    with main._source_limits(spec, config, stats):
+        asyncio.run(runner(None))
+
+    assert observed == {
+        "cities": 1,
+        "queries": 1,
+        "items": 25,
+        "detail_limit": 25,
+    }
+    assert "MAX_CITIES" not in os.environ
+    assert "MAX_QUERIES_PER_SOURCE" not in os.environ
+    assert "MAX_ITEMS_PER_SOURCE" not in os.environ
+
+
 def test_empty_critical_source_is_failed(monkeypatch):
     _clean_config(monkeypatch)
     monkeypatch.setenv("ONLY_SOURCE", "osm")
@@ -135,6 +198,11 @@ def test_handoff_is_atomic_idempotent_and_never_auto_approved(monkeypatch, tmp_p
         writer = csv.writer(handle, delimiter=";")
         writer.writerow(["city", "name"])
         writer.writerow(["Ялта", "Тест"])
+    quarantine = output_dir / "master_quarantine.csv"
+    with quarantine.open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.writer(handle, delimiter=";")
+        writer.writerow(["name", "quarantine_reason"])
+        writer.writerow(["Шум", "vk_missing_primary_food_signal"])
 
     manifest = main._write_handoff(
         config, output_dir, str(master), "", 1, failures=[]
@@ -142,10 +210,19 @@ def test_handoff_is_atomic_idempotent_and_never_auto_approved(monkeypatch, tmp_p
     latest = json.loads((output_dir / "handoff" / "latest.json").read_text(encoding="utf-8"))
 
     assert manifest["state"] == "dry_run_review"
+    assert manifest["schema_version"] == 3
     assert manifest["approved_for_send"] is False
     assert manifest["auto_send_allowed"] is False
     assert latest["idempotency_key"] == manifest["idempotency_key"]
     assert Path(manifest["master_csv"]).is_file()
+    immutable_quarantine = Path(manifest["quarantine"]["csv"])
+    assert immutable_quarantine.is_file()
+    assert manifest["quarantine"]["row_count"] == 1
+    assert manifest["quarantine"]["automation_eligible"] is False
+    assert main._sha256(immutable_quarantine) == manifest["quarantine"]["sha256"]
+    immutable_bytes = immutable_quarantine.read_bytes()
+    quarantine.write_text("changed\n", encoding="utf-8")
+    assert immutable_quarantine.read_bytes() == immutable_bytes
     assert not list((output_dir / "handoff").glob("*.tmp"))
 
 

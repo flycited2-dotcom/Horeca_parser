@@ -17,6 +17,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 
 from utils.csv_safety import neutralize_csv_formula
+from utils.quality import VK_QUARANTINE_FLAGS
 
 
 OUTREACH_HEADERS = [
@@ -30,10 +31,8 @@ TARGET_TYPES = {
     "столовая", "фудкорт", "пиццерия", "кондитерская",
 }
 
-HARD_REJECT_FLAGS = {
-    "outside_crimea", "vk_negative_terms", "vk_accommodation_primary",
-    "vk_non_horeca_primary",
-}
+HARD_REJECT_FLAGS = {"outside_crimea", "vk_negative_terms", *VK_QUARANTINE_FLAGS}
+MANUAL_SEGMENT_FLAGS = {"vk_manual_business_segment"}
 EMAIL_RE = re.compile(r"[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}", re.I)
 EMAIL_BLACKLIST = re.compile(
     r"(?:^|@)(?:example(?:\.|@)|test(?:\.|@))|"
@@ -118,6 +117,10 @@ def _review_reason(row: dict, min_confidence: float) -> str:
     flags = _flags(row)
     if flags & HARD_REJECT_FLAGS:
         return "hard_quality_flag"
+    if "vk_weak_contact_donor" in flags:
+        return "weak_vk_contact_donor"
+    if flags & MANUAL_SEGMENT_FLAGS:
+        return "manual_business_segment"
     confidence = _confidence(row)
     if confidence < min_confidence:
         return "low_confidence"

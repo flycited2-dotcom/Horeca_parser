@@ -57,6 +57,60 @@ def test_non_food_supplier_is_hard_flagged_even_if_description_mentions_restaura
     assert "vk_non_horeca_primary" in flags
 
 
+def test_supplier_inactive_consulting_and_aggregator_names_are_hard_flagged():
+    cases = [
+        (
+            {"name": "Магазин для кондитеров ТортСтрой", "activity": "Товары для творчества"},
+            "vk_supplier_primary",
+        ),
+        (
+            {"name": "Меловая доска для вашего бара, ресторана", "activity": "Другие товары"},
+            "vk_non_food_activity",
+        ),
+        (
+            {"name": "На память о кафе Черкио", "activity": "Общество"},
+            "vk_inactive_primary",
+        ),
+        (
+            {"name": "SANGRITA BAR Consult", "activity": "Бар, паб"},
+            "vk_consulting_primary",
+        ),
+        (
+            {"name": "Доставка еды из лучших ресторанов", "activity": "Еда"},
+            "vk_aggregator_primary",
+        ),
+    ]
+    for group, expected_flag in cases:
+        score, flags = _group_relevance(group, ["ресторан"])
+        assert score < 0.5
+        assert expected_flag in flags
+
+
+def test_activity_only_food_category_stays_below_outreach_threshold():
+    score, flags = _group_relevance(
+        {
+            "name": "Красный стул",
+            "activity": "Кулинария",
+            "description": "",
+        },
+        ["паб"],
+    )
+    assert score < 0.70
+    assert "vk_activity_only_food_signal" in flags
+    assert "vk_no_primary_food_signal" not in flags
+
+
+def test_mixed_or_off_premise_food_is_routed_to_manual_segment():
+    for group in (
+        {"name": "Ресторан и гостиничный комплекс Шерлок", "activity": "Ресторан"},
+        {"name": "Масло Кейтеринг Крым", "activity": "Доставка еды"},
+        {"name": "Детская комната и кафе", "activity": "Кафе"},
+    ):
+        score, flags = _group_relevance(group, ["ресторан"])
+        assert score > 0
+        assert "vk_manual_business_segment" in flags
+
+
 def test_vk_address_is_extracted():
     group = {"addresses": [{"city": {"title": "Ялта"}, "address": "ул. Морская, 1"}]}
     assert _pick_address(group) == "Ялта, ул. Морская, 1"

@@ -9,10 +9,10 @@ ENV: VK_TOKEN (user access_token со scope groups). Без токена — п�
 4. phone: из contacts. website: site (очищенный). social: vk.com/<screen_name>.
 5. save_item — persistent dedup сам отсеет повторы между прогонами.
 
-Фильтрации/классификации шума (как в hotels_sbor_baza vk_filter.py) здесь
-намеренно НЕТ — на первом этапе сохраняем все найденные группы как есть,
-чтобы увидеть реальную картину выдачи. Если шум окажется существенным,
-фильтр добавляется отдельным шагом (см. README).
+Широкая выдача сохраняется в raw result с confidence/quality flags. При сборке
+master отдельные VK-кандидаты без первичного food-сигнала уходят в
+master_quarantine.csv; если такой VK-контакт надёжно сопоставился с
+OSM/Яндекс/Crawler-объектом, он может обогатить сильную сущность.
 """
 import json
 import os
@@ -83,6 +83,13 @@ NEGATIVE_TERMS = (
     "интернет+тв", "интернет и тв", "строитель", "архитект", "недвижим",
     "снять квартиру", "квартиры посуточно", "доставка воды", "собор",
     "церковь", "храм", "викторин", "квиз", "тематические игры",
+    "магазин для кондитер", "товары для кондитер", "кондитерские украшения",
+    "украшения на торт", "меловая доска", "оборудование для ресторан",
+    "посуда для ресторан", "для вашего бара", "для вашего ресторана",
+    "consult", "консалт", "на память о кафе", "бывшее кафе",
+    "закрыто навсегда", "история кафе", "из лучших ресторанов",
+    "единая доставка", "сервис заказа", "агрегатор", "заказтайм",
+    "другие товары", "товары для творчества",
 )
 
 PRIMARY_FOOD_RE = re.compile(
@@ -93,7 +100,7 @@ PRIMARY_FOOD_RE = re.compile(
     re.IGNORECASE,
 )
 ACCOMMODATION_PRIMARY_RE = re.compile(
-    r"\b(?:отел\w*|гостиниц\w*|гостев\w+ дом\w*|пансионат\w*|санатори\w*|"
+    r"\b(?:отел\w*|гостини(?:ц|ч)\w*|гостев\w+ дом\w*|пансионат\w*|санатори\w*|"
     r"апартамент\w*|хостел\w*|курорт\w*|resort|hotel|villa)\b",
     re.IGNORECASE,
 )
@@ -102,6 +109,33 @@ NON_HORECA_PRIMARY_RE = re.compile(
     r"интернет\+?тв|провайдер\w*|архитек\w*|строител\w*|недвижим\w*|"
     r"квартир\w*|вод\w*|собор\w*|церк\w*|храм\w*|квиз\w*|викторин\w*|"
     r"экскурси\w*|путешеств\w*)\b",
+    re.IGNORECASE,
+)
+SUPPLIER_PRIMARY_RE = re.compile(
+    r"(?:магазин|товар\w*|инвентар\w*|оборудован\w*|сырь[её]|упаковк\w*|"
+    r"посуд\w*|доск\w*|украшени\w*)[^\n]{0,45}"
+    r"(?:кондитер\w*|торт\w*|кафе|бар\w*|ресторан\w*)|"
+    r"(?:кондитер\w*|кафе|бар\w*|ресторан\w*)[^\n]{0,45}"
+    r"(?:инвентар\w*|оборудован\w*|сырь[её]|упаковк\w*|посуд\w*)",
+    re.IGNORECASE,
+)
+INACTIVE_PRIMARY_RE = re.compile(
+    r"(?:на память о|бывш\w* (?:кафе|бар|ресторан)|закрыт\w* навсегда|"
+    r"истори\w* (?:кафе|бара|ресторана))",
+    re.IGNORECASE,
+)
+AGGREGATOR_PRIMARY_RE = re.compile(
+    r"(?:из лучших ресторанов|единая доставка|сервис заказа|агрегатор|заказтайм)",
+    re.IGNORECASE,
+)
+CONSULT_PRIMARY_RE = re.compile(r"\b(?:consult\w*|консалт\w*)\b", re.IGNORECASE)
+NON_FOOD_ACTIVITY_RE = re.compile(
+    r"^(?:другие товары|товары для творчества|мебель|оборудование)$",
+    re.IGNORECASE,
+)
+OFF_PREMISE_RE = re.compile(
+    r"(?:кейтеринг|фуршет|банкет(?:ный|ы)?|торт\w* на заказ|"
+    r"домашн\w* кондитер)",
     re.IGNORECASE,
 )
 
@@ -149,7 +183,7 @@ def _call(method: str, token: str, **params) -> dict:
 
 
 def _group_relevance(group: dict, matched_queries: list[str]) -> tuple[float, list[str]]:
-    """Мягкая оценка релевантности: ничего ценного не теряем, шум маркируем."""
+    """Score broad VK candidates; master later quarantines weak standalone rows."""
     corpus = " ".join(
         str(group.get(k) or "") for k in ("name", "activity", "description", "status")
     ).lower()
@@ -168,8 +202,14 @@ def _group_relevance(group: dict, matched_queries: list[str]) -> tuple[float, li
         flags.append("vk_negative_terms")
     if not positives:
         flags.append("vk_weak_relevance")
-    primary = " ".join(str(group.get(key) or "") for key in ("name", "activity"))
-    has_primary_food = bool(PRIMARY_FOOD_RE.search(primary))
+    name = str(group.get("name") or "")
+    activity = str(group.get("activity") or "")
+    description = str(group.get("description") or "")
+    primary = " ".join((name, activity))
+    name_food = bool(PRIMARY_FOOD_RE.search(name))
+    activity_food = bool(PRIMARY_FOOD_RE.search(activity))
+    description_food = bool(PRIMARY_FOOD_RE.search(description))
+    has_primary_food = name_food or activity_food
     if has_primary_food:
         score = min(1.0, score + 0.15)
     else:
@@ -181,6 +221,30 @@ def _group_relevance(group: dict, matched_queries: list[str]) -> tuple[float, li
     if NON_HORECA_PRIMARY_RE.search(primary) and not has_primary_food:
         flags.append("vk_non_horeca_primary")
         score = min(score, 0.25)
+    if SUPPLIER_PRIMARY_RE.search(primary):
+        flags.append("vk_supplier_primary")
+        score = min(score, 0.25)
+    if INACTIVE_PRIMARY_RE.search(primary):
+        flags.append("vk_inactive_primary")
+        score = min(score, 0.25)
+    if AGGREGATOR_PRIMARY_RE.search(primary):
+        flags.append("vk_aggregator_primary")
+        score = min(score, 0.35)
+    if CONSULT_PRIMARY_RE.search(primary):
+        flags.append("vk_consulting_primary")
+        score = min(score, 0.35)
+    if NON_FOOD_ACTIVITY_RE.search(activity.strip()):
+        flags.append("vk_non_food_activity")
+        score = min(score, 0.25)
+    if activity_food and not name_food and not description_food:
+        flags.append("vk_activity_only_food_signal")
+        score = min(score, 0.69)
+    if (
+        OFF_PREMISE_RE.search(primary)
+        or (ACCOMMODATION_PRIMARY_RE.search(primary) and has_primary_food)
+        or ("детск" in primary.casefold() and has_primary_food)
+    ):
+        flags.append("vk_manual_business_segment")
     if score < 0.5:
         flags.append("manual_review")
     return score, flags

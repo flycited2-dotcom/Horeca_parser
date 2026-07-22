@@ -254,6 +254,188 @@ def test_master_refresh_uses_newer_contact_for_same_observation(tmp_path):
     assert rows[0]["phone"] == "'+7 978 000-00-02"
 
 
+def test_master_refresh_replaces_stale_observation_quality_flags(tmp_path):
+    from utils.merger import FIELDNAMES, build_master
+
+    base = {
+        "source": "VK", "source_id": "700", "name": "Кафе Бриз",
+        "city": "Судак", "category": "кафе", "confidence": "0.80",
+    }
+    _write_result(tmp_path / "result_20260701_0000.csv", [
+        {
+            **base,
+            "quality_flags": "vk_negative_terms|manual_review",
+            "parsed_at": "2026-07-01 00:00",
+        },
+    ], FIELDNAMES)
+    _write_result(tmp_path / "result_20260708_0000.csv", [
+        {**base, "quality_flags": "", "parsed_at": "2026-07-08 00:00"},
+    ], FIELDNAMES)
+
+    master = build_master(str(tmp_path))
+    with open(master, encoding="utf-8-sig") as handle:
+        rows = list(csv.DictReader(handle, delimiter=";"))
+
+    assert len(rows) == 1
+    assert rows[0]["quality_flags"] == ""
+
+
+def test_master_quarantines_standalone_vk_noise_but_keeps_raw_file(tmp_path):
+    from utils.merger import FIELDNAMES, build_master
+
+    raw = tmp_path / "result_20260703_0000.csv"
+    _write_result(raw, [
+        {
+            "source": "VK", "source_id": "1", "name": "Отель Море",
+            "city": "Ялта", "email": "hotel@example.org",
+            "quality_flags": "vk_no_primary_food_signal|vk_accommodation_primary",
+        },
+        {
+            "source": "VK", "source_id": "2", "name": "Кафе Море",
+            "city": "Ялта", "email": "cafe@example.org",
+            "quality_flags": "", "category": "кафе",
+        },
+    ], FIELDNAMES)
+
+    master = build_master(str(tmp_path))
+    with open(master, encoding="utf-8-sig") as handle:
+        rows = list(csv.DictReader(handle, delimiter=";"))
+    with open(raw, encoding="utf-8-sig") as handle:
+        raw_rows = list(csv.DictReader(handle, delimiter=";"))
+
+    assert [row["name"] for row in rows] == ["Кафе Море"]
+    assert len(raw_rows) == 2
+    quarantine = tmp_path / "master_quarantine.csv"
+    with open(quarantine, encoding="utf-8-sig") as handle:
+        quarantined = list(csv.DictReader(handle, delimiter=";"))
+    assert len(quarantined) == 1
+    assert quarantined[0]["name"] == "Отель Море"
+    assert quarantined[0]["quarantine_reason"] == "vk_missing_primary_food_signal"
+
+
+def test_vk_weak_observation_can_enrich_strong_cross_source_anchor(tmp_path):
+    from utils.merger import FIELDNAMES, build_master
+
+    _write_result(tmp_path / "result_20260704_0000.csv", [
+        {
+            "source": "OSM", "source_id": "node/9", "name": "Маяк",
+            "city": "Ялта", "phone": "+7 978 999-88-77", "category": "кафе",
+        },
+        {
+            "source": "VK", "source_id": "9", "name": "Маяк",
+            "city": "Ялта", "phone": "+7 978 999-88-77",
+            "email": "info@mayak.example",
+            "quality_flags": "vk_no_primary_food_signal|manual_review",
+        },
+    ], FIELDNAMES)
+
+    master = build_master(str(tmp_path))
+    with open(master, encoding="utf-8-sig") as handle:
+        rows = list(csv.DictReader(handle, delimiter=";"))
+
+    assert len(rows) == 1
+    assert rows[0]["email"] == "info@mayak.example"
+    assert rows[0]["sources"] == "OSM|VK"
+    assert set(rows[0]["quality_flags"].split("|")) == {
+        "manual_review",
+        "vk_weak_contact_donor",
+        "vk_weak_email_donor",
+        "vk_weak_observation_linked",
+    }
+    assert "vk_no_primary_food_signal" in rows[0]["provenance"]
+
+
+def test_vk_weak_observation_cannot_override_anchor_contacts(tmp_path):
+    from utils.merger import FIELDNAMES, build_master
+
+    _write_result(tmp_path / "result_20260704_0000.csv", [
+        {
+            "source": "OSM", "source_id": "node/10", "name": "Кафе Маяк",
+            "city": "Ялта", "phone": "+7 978 111-11-11",
+            "email": "info@mayak.example", "website": "https://mayak.example",
+            "address": "ул. Морская, 10", "category": "кафе",
+            "confidence": "0.90",
+        },
+        {
+            "source": "VK", "source_id": "10", "name": "Кафе Маяк",
+            "city": "Ялта", "phone": "+7 978 999-99-99",
+            "email": "hotel@noise.example", "website": "https://noise.example",
+            "address": "улица Морская, 10",
+            "quality_flags": "vk_accommodation_primary|vk_no_primary_food_signal",
+        },
+    ], FIELDNAMES)
+
+    master = build_master(str(tmp_path))
+    with open(master, encoding="utf-8-sig") as handle:
+        row = next(csv.DictReader(handle, delimiter=";"))
+
+    assert row["phone"] == "'+7 978 111-11-11"
+    assert row["email"] == "info@mayak.example"
+    assert row["website"] == "https://mayak.example"
+    assert "hotel@noise.example" not in row["all_emails"]
+    assert "noise.example" not in row["all_websites"]
+    assert row["quality_flags"] == "vk_weak_observation_linked"
+    assert "hotel@noise.example" in row["provenance"]
+
+
+def test_cross_source_merge_does_not_pre_poison_anchor_from_weak_vk(
+    isolated_pipeline,
+):
+    storage, _, _ = isolated_pipeline
+    assert storage.save_item({
+        "source": "OSM", "source_id": "node/12", "name": "Кафе Прибой",
+        "city": "Ялта", "address": "ул. Морская, 12", "category": "кафе",
+    })
+    assert storage.save_item({
+        "source": "VK", "source_id": "12", "name": "Кафе Прибой",
+        "city": "Ялта", "address": "улица Морская, 12",
+        "email": "weak@hotel.example",
+        "quality_flags": "vk_accommodation_primary|vk_no_primary_food_signal",
+    })
+
+    storage.cross_source_merge()
+
+    osm = next(row for row in storage._rows if row["source"] == "OSM")
+    vk = next(row for row in storage._rows if row["source"] == "VK")
+    assert osm["email"] == ""
+    assert vk["email"] == "weak@hotel.example"
+    assert osm["sources"] == "OSM|VK"
+    assert "weak@hotel.example" in osm["provenance"]
+
+
+def test_master_and_quarantine_roll_back_together_on_publish_failure(
+    monkeypatch, tmp_path
+):
+    from utils import merger
+
+    (tmp_path / "master_all.csv").write_text("old-master\n", encoding="utf-8")
+    (tmp_path / "master_quarantine.csv").write_text(
+        "old-quarantine\n", encoding="utf-8"
+    )
+    _write_result(tmp_path / "result_20260704_0000.csv", [{
+        "source": "OSM", "source_id": "node/11", "name": "Кафе Волна",
+        "city": "Ялта", "category": "кафе",
+    }], merger.FIELDNAMES)
+
+    real_replace = merger.os.replace
+
+    def fail_quarantine_publish(source, target):
+        if str(source).endswith("master_quarantine.csv.tmp"):
+            raise PermissionError("simulated quarantine publish failure")
+        return real_replace(source, target)
+
+    monkeypatch.setattr(merger.os, "replace", fail_quarantine_publish)
+    with pytest.raises(PermissionError, match="simulated"):
+        merger.build_master(str(tmp_path))
+
+    assert (tmp_path / "master_all.csv").read_text(encoding="utf-8") == "old-master\n"
+    assert (tmp_path / "master_quarantine.csv").read_text(
+        encoding="utf-8"
+    ) == "old-quarantine\n"
+    assert not list(tmp_path.glob("*.tmp"))
+    assert not list(tmp_path.glob("*.rollback"))
+
+
 def test_canonical_entity_retains_all_alternate_contacts():
     from utils.entity_resolution import canonicalize_cluster
     from utils.storage import FIELDS

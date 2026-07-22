@@ -40,17 +40,34 @@ def test_outreach_export_matches_sender_contract_and_quality_gates(tmp_path):
             "entity_id": "ent-duplicate", "name": "Дубль", "city": "Ялта",
             "client_type": "ресторан", "email": "info@more.ru", "confidence": "0.80",
         },
+        {
+            "entity_id": "ent-manual", "name": "Кейтеринг", "city": "Ялта",
+            "client_type": "ресторан", "email": "info@catering.ru",
+            "confidence": "0.99", "quality_flags": "vk_manual_business_segment",
+        },
+        {
+            "entity_id": "ent-donor", "name": "Кафе Донор", "city": "Ялта",
+            "client_type": "кафе", "email": "weak@donor.ru",
+            "confidence": "0.99",
+            "quality_flags": "manual_review|vk_weak_contact_donor",
+        },
     ])
 
     result = build_outreach_exports(str(master), str(tmp_path), run_id="test-run")
 
     assert result["ready_rows"] == 2
-    assert result["review_rows"] == 3
+    assert result["review_rows"] == 5
     assert result["approved_for_send"] is False
     with open(result["ready_csv"], encoding="utf-8-sig") as handle:
         rows = list(csv.DictReader(handle, delimiter=";"))
     assert list(rows[0]) == OUTREACH_HEADERS
     assert {row["Email"] for row in rows} == {"info@more.ru", "booking@briz.ru"}
+    with open(result["review_csv"], encoding="utf-8-sig") as handle:
+        review_rows = list(csv.DictReader(handle, delimiter=";"))
+    manual = next(row for row in review_rows if row["entity_id"] == "ent-manual")
+    assert manual["review_reason"] == "manual_business_segment"
+    donor = next(row for row in review_rows if row["entity_id"] == "ent-donor")
+    assert donor["review_reason"] == "weak_vk_contact_donor"
 
     workbook = load_workbook(result["ready_xlsx"], read_only=True)
     assert workbook.sheetnames == ["Контакты", "Метаданные"]

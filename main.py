@@ -315,6 +315,40 @@ def preflight(
     if "vk" in keys and not (os.getenv("VK_TOKEN") or "").strip():
         errors.append("VK_TOKEN is required when the VK source is selected")
 
+    if "yandex" in keys:
+        try:
+            yandex_state = yandex_maps._new_run_state(config.max_items_per_source)
+            city_offset = yandex_maps._env_int(("YANDEX_CITY_OFFSET",), 0)
+            query_offset = yandex_maps._env_int(("YANDEX_QUERY_OFFSET",), 0)
+            results_per_query = yandex_maps._env_int(
+                ("YANDEX_RESULTS_PER_QUERY",), 100, minimum=1
+            )
+            max_scrolls = yandex_maps._env_int(
+                ("YANDEX_MAX_SCROLLS",), 30, minimum=1
+            )
+            if city_offset >= len(yandex_maps._ALL_CITIES):
+                errors.append(
+                    f"YANDEX_CITY_OFFSET={city_offset} is outside "
+                    f"0..{len(yandex_maps._ALL_CITIES) - 1}"
+                )
+            if query_offset >= len(yandex_maps._ALL_QUERIES):
+                errors.append(
+                    f"YANDEX_QUERY_OFFSET={query_offset} is outside "
+                    f"0..{len(yandex_maps._ALL_QUERIES) - 1}"
+                )
+            warnings.append(
+                "Yandex limits: "
+                f"city_offset={city_offset}, query_offset={query_offset}, "
+                f"results_per_query={results_per_query}, max_scrolls={max_scrolls}, "
+                f"detail_requests={yandex_state.detail_limit or 'unlimited'}"
+            )
+            if not yandex_state.detail_limit:
+                warnings.append(
+                    "YANDEX_MAX_DETAIL_REQUESTS=0 disables the production safety bound"
+                )
+        except ValueError as exc:
+            errors.append(str(exc))
+
     if config.auto_notify:
         missing = [
             key
@@ -406,6 +440,21 @@ def _source_limits(spec: SourceSpec, config: RunConfig, stats: dict[str, int]):
     keeps existing v1 modules bounded without changing their public runner API.
     """
     mutations: list[tuple[str, Any]] = []
+    env_mutations: list[tuple[str, str | None]] = []
+
+    # Dry-run defaults live in RunConfig even when MAX_* is absent from the
+    # process environment. Parsers that read the environment directly must
+    # see those resolved caps too, otherwise a nominal 1×1×25 canary becomes
+    # an unlimited crawl. Preserve explicit non-empty caller values.
+    for env_name, resolved_value in (
+        ("MAX_CITIES", config.max_cities),
+        ("MAX_QUERIES_PER_SOURCE", config.max_queries_per_source),
+        ("MAX_ITEMS_PER_SOURCE", config.max_items_per_source),
+    ):
+        previous = os.environ.get(env_name)
+        if resolved_value and not str(previous or "").strip():
+            env_mutations.append((env_name, previous))
+            os.environ[env_name] = str(resolved_value)
 
     def replace(name: str, value: Any) -> None:
         if hasattr(spec.module, name):
@@ -445,6 +494,11 @@ def _source_limits(spec: SourceSpec, config: RunConfig, stats: dict[str, int]):
     finally:
         for name, original in reversed(mutations):
             setattr(spec.module, name, original)
+        for name, previous in reversed(env_mutations):
+            if previous is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = previous
 
 
 def _reported_count(result: Any, stats: dict[str, int], added: int) -> int:
@@ -578,6 +632,15 @@ def _atomic_copy(source: Path, target: Path) -> None:
     os.replace(tmp, target)
 
 
+def _immutable_copy(source: Path, target: Path) -> None:
+    """Create a run-specific artifact once; never overwrite different bytes."""
+    if target.exists():
+        if _sha256(source) == _sha256(target):
+            return
+        raise RuntimeError(f"immutable handoff artifact already exists: {target}")
+    _atomic_copy(source, target)
+
+
 def _write_handoff(
     config: RunConfig,
     output_dir: Path,
@@ -591,12 +654,12 @@ def _write_handoff(
     handoff_dir = output_dir / "handoff"
     csv_source = Path(master_csv)
     csv_target = handoff_dir / f"master_all_{config.run_id}.csv"
-    _atomic_copy(csv_source, csv_target)
+    _immutable_copy(csv_source, csv_target)
 
     xlsx_target: Path | None = None
     if master_xlsx and Path(master_xlsx).is_file():
         xlsx_target = handoff_dir / f"master_all_{config.run_id}.xlsx"
-        _atomic_copy(Path(master_xlsx), xlsx_target)
+        _immutable_copy(Path(master_xlsx), xlsx_target)
 
     digest = _sha256(csv_target)
     if failures:
@@ -622,7 +685,7 @@ def _write_handoff(
                 continue
             suffix = "".join(source_path.suffixes)
             target = handoff_dir / f"{source_path.stem}_{config.run_id}{suffix}"
-            _atomic_copy(source_path, target)
+            _immutable_copy(source_path, target)
             outreach_manifest[key] = str(target.resolve())
             outreach_manifest[key + "_sha256"] = _sha256(target)
         outreach_digest = outreach_manifest.get("ready_csv_sha256", "")
@@ -630,8 +693,22 @@ def _write_handoff(
             f"horeca-outreach-v1:{outreach_digest}" if outreach_digest else None
         )
 
+    quarantine_manifest: dict[str, Any] | None = None
+    quarantine_source = output_dir / "master_quarantine.csv"
+    if quarantine_source.is_file():
+        quarantine_target = handoff_dir / f"master_quarantine_{config.run_id}.csv"
+        _immutable_copy(quarantine_source, quarantine_target)
+        quarantine_digest = _sha256(quarantine_target)
+        quarantine_manifest = {
+            "csv": str(quarantine_target.resolve()),
+            "sha256": quarantine_digest,
+            "row_count": _count_csv_rows(str(quarantine_target)),
+            "automation_eligible": False,
+            "idempotency_key": f"horeca-quarantine-v1:{quarantine_digest}",
+        }
+
     manifest = {
-        "schema_version": 2,
+        "schema_version": 3,
         "run_id": config.run_id,
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "state": state,
@@ -647,6 +724,7 @@ def _write_handoff(
         "failures": failures,
         "columns": list(storage.FIELDS),
         "outreach": outreach_manifest,
+        "quarantine": quarantine_manifest,
     }
     manifest_path = handoff_dir / f"handoff_{config.run_id}.json"
     _atomic_json(manifest_path, manifest)
@@ -793,6 +871,9 @@ async def _pipeline(config: RunConfig, output_dir: Path) -> int:
             summary["artifacts"].update(
                 master_csv=str(Path(master_csv).resolve()) if master_csv else None,
                 master_xlsx=str(Path(master_xlsx).resolve()) if master_xlsx else None,
+                master_quarantine=str(
+                    (output_dir / "master_quarantine.csv").resolve()
+                ) if (output_dir / "master_quarantine.csv").is_file() else None,
             )
             summary["master_rows"] = _count_csv_rows(master_csv)
             if summary["master_rows"] < config.min_records_total:

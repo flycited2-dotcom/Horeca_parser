@@ -15,6 +15,7 @@ from utils.entity_resolution import (
     observation_identity,
     provenance_for_rows,
 )
+from utils.quality import is_master_anchor
 
 FIELDS = [
     "city", "name", "client_type", "category",
@@ -238,15 +239,22 @@ def cross_source_merge() -> int:
     enriched = 0
     metadata_changed = False
     for rows in cluster_rows(_rows):
-        canonical = canonicalize_cluster(rows, FIELDS)
+        full_canonical = canonicalize_cluster(rows, FIELDS)
+        anchors = [row for row in rows if is_master_anchor(row)]
+        anchor_canonical = (
+            canonicalize_cluster(anchors, FIELDS) if anchors else None
+        )
         for row in rows:
-            for field in _MERGE_FIELDS:
-                if row.get(field) or not canonical.get(field):
-                    continue
-                row[field] = canonical[field]
-                enriched += 1
+            # A weak broad-source observation must never pre-poison a trusted
+            # observation before the master-level donor gate runs.
+            if is_master_anchor(row) and anchor_canonical:
+                for field in _MERGE_FIELDS:
+                    if row.get(field) or not anchor_canonical.get(field):
+                        continue
+                    row[field] = anchor_canonical[field]
+                    enriched += 1
             for field in ("entity_id", "sources", "provenance", "first_seen", "last_seen"):
-                value = canonical.get(field, "")
+                value = full_canonical.get(field, "")
                 if value and row.get(field) != value:
                     row[field] = value
                     metadata_changed = True
